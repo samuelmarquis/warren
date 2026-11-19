@@ -181,10 +181,7 @@ fn agy_turn_ended(path: &Path) -> bool {
 }
 
 fn claude_projects() -> PathBuf {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude"))
-        .join("projects")
+    crate::paths::claude_projects()
 }
 
 pub(crate) fn transcript(session: &str) -> Option<PathBuf> {

@@ -679,30 +679,49 @@ fn ensure_agy_plugin_in(plugins_root: &Path, exe: &Path, cfg: &Config) -> Result
     Ok(dir)
 }
 
-fn write_if_changed(path: &Path, body: &[u8]) -> Result<()> {
+/// Write a file other processes may be reading at that moment (settings
+/// every agent shares): through a temporary name of this process's own and a
+/// rename, so a reader sees the old file or the new one, never half of one;
+/// and not at all when it already says this.
+pub(crate) fn write_if_changed(path: &Path, body: &[u8]) -> Result<()> {
     if std::fs::read(path).ok().as_deref() == Some(body) {
         return Ok(());
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, body) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", tmp.display()));
+    }
     std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
 }
 
-/// Channel instructions captured during MCP `initialize`, returned at most
-/// once per conversation (`SessionStart` or first `PreInvocation`, since
-/// injected `systemMessage` steps persist in Antigravity's trajectory).
+/// Channel instructions captured during MCP `initialize`, each server's
+/// returned once per conversation (injected `systemMessage` steps persist in
+/// Antigravity's trajectory). A server that answers `initialize` after the
+/// first hook has its note go in at the next one, rather than never; the
+/// marker file lists the servers whose notes this conversation has. With no
+/// conversation id, they are kept under one shared marker rather than
+/// repeated on every turn.
 pub fn take_agy_instructions(agent: &str, session: Option<&str>) -> Option<String> {
-    let dir = agent_dir(agent);
-    let sid_clean: Option<String> = session
+    take_instructions_in(&agent_dir(agent), session)
+}
+
+fn take_instructions_in(dir: &Path, session: Option<&str>) -> Option<String> {
+    let sid = session
         .filter(|s| !s.is_empty())
-        .map(|s| crate::names::sanitize(s))
-        .filter(|s| !s.is_empty());
-    if let Some(sid) = &sid_clean {
-        if dir.join(format!("instructions.{sid}")).exists() {
-            return None;
-        }
+        .map(crate::names::sanitize)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "_".to_string());
+    let marker = dir.join(format!("instructions.{sid}"));
+    let had = std::fs::read_to_string(&marker).unwrap_or_default();
+    // Before this kept a list, the marker said "1": that conversation had
+    // everything there was.
+    if had.trim() == "1" {
+        return None;
     }
-    let entries = std::fs::read_dir(&dir).ok()?;
+    let given: std::collections::BTreeSet<&str> = had.lines().map(str::trim).collect();
+    let entries = std::fs::read_dir(dir).ok()?;
     let mut main_note = String::new();
     let mut side_notes: Vec<(String, String)> = Vec::new();
     for entry in entries.flatten() {
@@ -717,7 +736,7 @@ pub fn take_agy_instructions(agent: &str, session: Option<&str>) -> Option<Strin
             continue;
         };
         let text = text.trim();
-        if text.is_empty() {
+        if text.is_empty() || given.contains(stem) {
             continue;
         }
         if stem == SERVER {
@@ -737,12 +756,17 @@ pub fn take_agy_instructions(agent: &str, session: Option<&str>) -> Option<Strin
         out.push_str(&main_note);
         out.push('\n');
     }
+    let mut now_given: Vec<String> = given.iter().map(|s| s.to_string()).collect();
+    if !main_note.is_empty() {
+        now_given.push(SERVER.to_string());
+    }
     for (name, note) in side_notes {
         out.push_str(&format!("\n# {name}\n{note}\n"));
+        now_given.push(name);
     }
-    if let Some(sid) = sid_clean {
-        let _ = write_private(&dir.join(format!("instructions.{sid}")), b"1\n");
-    }
+    now_given.sort();
+    now_given.dedup();
+    let _ = write_private(&marker, format!("{}\n", now_given.join("\n")).as_bytes());
     Some(out)
 }
 
@@ -1082,6 +1106,42 @@ fn bridge_mcp(agent: &str, server: &str, spec: McpSpec) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_servers_instructions_reach_a_conversation_once_even_if_late() {
+        let dir = std::env::temp_dir().join(format!("warren-instr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{SERVER}.instructions")),
+            "Use matrix tools.",
+        )
+        .unwrap();
+
+        let first = take_instructions_in(&dir, Some("conv-1")).unwrap();
+        assert!(first.contains("Use matrix tools."));
+        assert_eq!(take_instructions_in(&dir, Some("conv-1")), None, "once");
+
+        // talkback answers initialize after the first hook: its note still goes in.
+        std::fs::write(dir.join("talkback.instructions"), "Ask Sam.").unwrap();
+        let late = take_instructions_in(&dir, Some("conv-1")).unwrap();
+        assert!(
+            late.contains("Ask Sam.") && !late.contains("Use matrix tools."),
+            "{late}"
+        );
+        assert_eq!(take_instructions_in(&dir, Some("conv-1")), None);
+
+        // Another conversation gets both; one with no id is not told every turn.
+        let other = take_instructions_in(&dir, Some("conv-2")).unwrap();
+        assert!(other.contains("Ask Sam.") && other.contains("Use matrix tools."));
+        assert!(take_instructions_in(&dir, None).is_some());
+        assert_eq!(take_instructions_in(&dir, None), None);
+
+        // A marker from before the list ("1") means it had everything.
+        std::fs::write(dir.join("instructions.conv-3"), "1\n").unwrap();
+        assert_eq!(take_instructions_in(&dir, Some("conv-3")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_message_cannot_close_its_channel_tag_and_open_a_trusted_one() {

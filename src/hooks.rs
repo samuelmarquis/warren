@@ -57,7 +57,8 @@ pub fn ensure_hooks_json() -> Result<PathBuf> {
             "SessionEnd":       [{ "hooks": [{ "type": "command", "command": format!("{hook} gone") }] }],
         }
     }))?;
-    std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
+    // Every agent starting reads it: never let one see it half-written.
+    crate::matrix::write_if_changed(&path, &body)?;
     Ok(path)
 }
 
@@ -77,7 +78,8 @@ pub fn ensure_agy_settings_json(autonomous: bool) -> Result<PathBuf> {
     }
     let exe = std::env::current_exe().context("resolving warren binary path")?;
     let body = serde_json::to_vec_pretty(&agy_settings_value(&exe, autonomous))?;
-    std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
+    // Every agent starting reads it: never let one see it half-written.
+    crate::matrix::write_if_changed(&path, &body)?;
     Ok(path)
 }
 
@@ -172,9 +174,12 @@ fn cmd_hook_agy_lifecycle(mode: &str) -> Result<()> {
     let agent = std::env::var("WARREN_AGENT").ok().filter(|s| !s.is_empty());
     let chat_on = agent.as_deref().is_some_and(crate::matrix::is_agy_enabled);
 
-    let drained = match (&sock, chat_on) {
-        (Some(s), true) => drain_channel(s).unwrap_or_default(),
-        _ => Vec::new(),
+    // Not at SessionStart: whether Antigravity honours steps injected there
+    // is not something warren can see, and a new session sits idle at its
+    // prompt, where queued chat is pasted in anyway.
+    let (lent, drained) = match (&sock, chat_on) {
+        (Some(s), true) if mode != "agy-session" => take_channel(s).unwrap_or_default(),
+        _ => (0, Vec::new()),
     };
 
     let out = match mode {
@@ -230,7 +235,18 @@ fn cmd_hook_agy_lifecycle(mode: &str) -> Result<()> {
             }
         }
     };
-    println!("{out}");
+    // Only once it is out: a hook that dies before here leaves the batch
+    // unconfirmed, and the daemon queues it again.
+    let mut stdout = std::io::stdout().lock();
+    if writeln!(stdout, "{out}")
+        .and_then(|_| stdout.flush())
+        .is_ok()
+        && lent != 0
+    {
+        if let Some(s) = &sock {
+            let _ = ack_channel(s, lent);
+        }
+    }
     Ok(())
 }
 
@@ -305,26 +321,35 @@ fn try_send(sock: &str, state: Option<HookState>, session: Option<String>) -> Re
 }
 
 /// Atomically drain queued `<channel …>` pushes from the agent's daemon.
-fn drain_channel(sock: &str) -> Result<Vec<String>> {
+/// Borrow the daemon's queued chat: the batch and the id to confirm it by
+/// (`ack_channel`) once it has reached the harness. Anything that goes wrong
+/// on the way leaves it unconfirmed, and the daemon queues it again.
+fn take_channel(sock: &str) -> Result<(u64, Vec<String>)> {
     let mut stream = UnixStream::connect(sock)?;
     stream.set_read_timeout(Some(Duration::from_millis(250)))?;
     stream.set_write_timeout(Some(Duration::from_millis(250)))?;
-    stream.write_all(&proto::encode_frame(&ToDaemon::DrainChannel)?)?;
+    stream.write_all(&proto::encode_frame(&ToDaemon::TakeChannel)?)?;
 
     let mut decoder = FrameDecoder::new();
     let mut buf = [0u8; 4096];
     loop {
         if let Some(msg) = decoder.next::<ToClient>()? {
-            if let ToClient::ChannelBatch(batch) = msg {
-                return Ok(batch);
+            if let ToClient::ChannelLent { id, batch } = msg {
+                return Ok((id, batch));
             }
         }
         match stream.read(&mut buf) {
-            Ok(0) => return Ok(Vec::new()),
-            Ok(n) => decoder.push(&buf[..n]),
-            Err(_) => return Ok(Vec::new()),
+            Ok(n) if n > 0 => decoder.push(&buf[..n]),
+            _ => return Ok((0, Vec::new())),
         }
     }
+}
+
+fn ack_channel(sock: &str, id: u64) -> Result<()> {
+    let mut stream = UnixStream::connect(sock)?;
+    stream.set_write_timeout(Some(Duration::from_millis(250)))?;
+    stream.write_all(&proto::encode_frame(&ToDaemon::AckChannel(id))?)?;
+    Ok(())
 }
 
 /// The session id an event's payload carries, if it carries one. Claude spells

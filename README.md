@@ -456,8 +456,11 @@ starts); OMP takes it through `omp/warren-matrix.ts`, an extension built into
 warren; Antigravity takes it through a `warren-matrix` plugin registered under
 `~/.gemini/config/plugins/` whose `warren __mcp` bridge proxies each agent's
 own channel by `$WARREN_AGENT`, wakes idle prompts via bracketed paste, and
-drains mid-turn pushes between steps through `PostInvocation` and `Stop`
-hooks. What warren adds is the part only it can: starting each agent's
+hands mid-turn pushes over between steps through `PreInvocation`,
+`PostInvocation` and `Stop` hooks (a batch a hook never confirms goes back in
+the queue). An idle prompt with a draft in it waits while the draft is being
+written; one left alone for 10 seconds is cleared before the message goes in.
+What warren adds is the part only it can: starting each agent's
 channel with it, and vouching for the agents it made.
 
 - **Agents name themselves.** A new agent has no account. When it wants one

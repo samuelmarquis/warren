@@ -88,6 +88,11 @@ const RETITLE_ENTER_AFTER: Duration = Duration::from_millis(400);
 /// Hold off pasting a `<channel …>` wake while someone is actively typing in
 /// the prompt, without letting an old stray keypress deafen the agent forever.
 const CHANNEL_TYPING_QUIET: Duration = Duration::from_secs(10);
+/// How long a hook has to say it handed a lent batch of chat on before the
+/// batch goes back in the queue (Antigravity gives a hook 5s).
+const CHANNEL_LEND_FOR: Duration = Duration::from_secs(10);
+/// The most Ctrl-U presses a stale draft is cleared with.
+const DRAFT_CLEAR_MAX: usize = 512;
 /// Claude Code repaints at least every second all through a turn (the
 /// spinner and its timer run even while a tool is silent). A "working" hook
 /// with the screen this still for this long, and a transcript that ends its
@@ -120,6 +125,25 @@ static DAEMON_STARTED: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 });
+
+/// A duration, or the environment's override of it in ms (tests).
+fn tunable(var: &str, default: Duration) -> Duration {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(default)
+}
+
+/// CHANNEL_TYPING_QUIET, or WARREN_CHANNEL_TYPING_MS (tests).
+fn typing_quiet() -> Duration {
+    tunable("WARREN_CHANNEL_TYPING_MS", CHANNEL_TYPING_QUIET)
+}
+
+/// CHANNEL_LEND_FOR, or WARREN_CHANNEL_LEND_MS (tests).
+fn lend_for() -> Duration {
+    tunable("WARREN_CHANNEL_LEND_MS", CHANNEL_LEND_FOR)
+}
 
 /// STALE_WORKING, or WARREN_STALE_WORKING_MS (tests).
 fn stale_working() -> Duration {
@@ -418,6 +442,12 @@ struct Daemon {
     channel_queue: VecDeque<String>,
     /// Pasted `<channel …>` text is in the prompt; Enter follows a moment later.
     channel_enter_at: Option<Instant>,
+    /// Batches a hook took and has not confirmed yet: (id, events, due back).
+    channel_lent: Vec<(u64, Vec<String>, Instant)>,
+    next_lend: u64,
+    /// Lines a viewer has typed or pasted into the prompt since its last
+    /// turn began, so a stale draft can be cleared whole.
+    draft_lines: usize,
 }
 
 pub fn run(args: DaemonArgs) -> Result<()> {
@@ -569,6 +599,9 @@ pub fn run(args: DaemonArgs) -> Result<()> {
         last_typed: None,
         channel_queue: VecDeque::new(),
         channel_enter_at: None,
+        channel_lent: Vec::new(),
+        next_lend: 1,
+        draft_lines: 0,
     };
 
     // Up: anything said on stderr from here on is not a reason it failed to
@@ -650,7 +683,7 @@ impl Daemon {
                 .then(|| self.last_output + RETITLE_QUIET)
                 .filter(|&at| at > Instant::now());
             let typing_at = (!self.channel_queue.is_empty())
-                .then(|| self.last_typed.map(|t| t + CHANNEL_TYPING_QUIET))
+                .then(|| self.last_typed.map(|t| t + typing_quiet()))
                 .flatten()
                 .filter(|&at| at > Instant::now());
             for at in [
@@ -661,6 +694,7 @@ impl Daemon {
                 self.channel_enter_at,
                 settle_at,
                 typing_at,
+                self.channel_lent.iter().map(|l| l.2).min(),
             ]
             .into_iter()
             .flatten()
@@ -737,6 +771,7 @@ impl Daemon {
             }
 
             self.drain_term_events();
+            self.reclaim_lent();
             self.deliver_retitle();
             self.deliver_channel();
             self.write_pty();
@@ -1031,6 +1066,7 @@ impl Daemon {
         self.channel_enter_at = None;
         self.typed_since_turn = !self.pty_in.is_empty();
         self.last_typed = None;
+        self.draft_lines = 0;
         self.hook = None; // no process, no lifecycle state
         self.power = Power::Asleep;
         self.flush_frame(); // the frozen screen is the agent's last word
@@ -1186,15 +1222,20 @@ impl Daemon {
                     if self.pty.is_some() || self.pty_in.len() + bytes.len() <= ASLEEP_INPUT_CAP {
                         self.pty_in.extend_from_slice(&bytes);
                         self.typed_since_turn = true;
-                        if bytes
-                            .iter()
-                            .any(|b| matches!(b, b'\r' | b'\n' | 0x03 | 0x15))
-                        {
-                            self.last_typed = None;
-                        } else if !bytes.starts_with(b"\x1b")
-                            && bytes.iter().any(|&b| b >= 0x20 || b == b'\t')
-                        {
+                        // A draft is whatever a viewer typed or pasted since
+                        // the turn began: printable keys, a paste, a newline
+                        // put in with ctrl+j or alt+enter. Only the turn
+                        // starting ends it — Enter may be `\`+Enter (a
+                        // newline), ctrl+c does not clear Antigravity's
+                        // prompt, and ctrl+u clears one line of it.
+                        let paste = bytes.starts_with(b"\x1b[200~");
+                        let newline = matches!(&bytes[..], b"\n" | b"\x1b\r" | b"\x1b\n");
+                        let printable = !bytes.starts_with(b"\x1b")
+                            && bytes.iter().any(|&b| b >= 0x20 || b == b'\t');
+                        if paste || newline || printable {
                             self.last_typed = Some(Instant::now());
+                            self.draft_lines +=
+                                bytes.iter().filter(|&&b| b == b'\n' || b == b'\r').count();
                         }
                     }
                 }
@@ -1293,6 +1334,7 @@ impl Daemon {
                     // Whatever was typed went in with the prompt.
                     self.typed_since_turn = false;
                     self.last_typed = None;
+                    self.draft_lines = 0;
                 }
                 // A turn just ended or began: look now, not in a few seconds.
                 if self.background_at.is_some() {
@@ -1363,6 +1405,32 @@ impl Daemon {
                 {
                     self.logf(&format!("channel push queued ({} bytes)", xml.len()));
                     self.channel_queue.push_back(xml);
+                }
+            }
+            ToDaemon::TakeChannel => {
+                self.reclaim_lent();
+                let batch: Vec<String> = self.channel_queue.drain(..).collect();
+                let id = if batch.is_empty() {
+                    0
+                } else {
+                    let id = self.next_lend;
+                    self.next_lend += 1;
+                    self.logf(&format!("channel lent ({} messages, #{id})", batch.len()));
+                    self.channel_lent
+                        .push((id, batch.clone(), Instant::now() + lend_for()));
+                    id
+                };
+                let reply = ToClient::ChannelLent { id, batch };
+                let conn = self.conns.get_mut(&key).unwrap();
+                send_to(conn, &reply);
+                conn.close_after_write = true;
+                conn.flush();
+            }
+            ToDaemon::AckChannel(id) => {
+                let before = self.channel_lent.len();
+                self.channel_lent.retain(|l| l.0 != id);
+                if self.channel_lent.len() < before {
+                    self.logf(&format!("channel #{id} delivered"));
                 }
             }
             ToDaemon::DrainChannel => {
@@ -1785,6 +1853,7 @@ impl Daemon {
                     self.pty_in.push(b'\r');
                     self.typed_since_turn = false;
                     self.last_typed = None;
+                    self.draft_lines = 0;
                 }
             }
             return;
@@ -1799,9 +1868,27 @@ impl Daemon {
             || !idle_prompt
             || self
                 .last_typed
-                .is_some_and(|t| t.elapsed() < CHANNEL_TYPING_QUIET)
+                .is_some_and(|t| t.elapsed() < typing_quiet())
             || self.last_output.elapsed() < RETITLE_QUIET
         {
+            return;
+        }
+        if self.last_typed.is_some() {
+            // A draft left alone this long is a stray, not a message being
+            // written: clear it, so the chat goes in on its own instead of
+            // glued to it. End, then Ctrl-U line by line (each press clears
+            // to the start of a line, or joins it to the one above); spare
+            // presses on an empty prompt do nothing. The repaint holds the
+            // paste back until the prompt settles.
+            let presses = (2 * (self.draft_lines + 1)).min(DRAFT_CLEAR_MAX);
+            self.logf(&format!(
+                "channel wake: clearing a stale draft ({presses} x ctrl-u)"
+            ));
+            self.pty_in.extend_from_slice(b"\x1b[F");
+            self.pty_in.extend(std::iter::repeat_n(0x15u8, presses));
+            self.last_typed = None;
+            self.draft_lines = 0;
+            self.last_output = Instant::now();
             return;
         }
         let batch: Vec<String> = self.channel_queue.drain(..).collect();
@@ -1831,6 +1918,30 @@ impl Daemon {
         self.channel_enter_at = Some(Instant::now() + RETITLE_ENTER_AFTER);
         let update = ToClient::StateChanged(self.state());
         self.broadcast(&update);
+    }
+
+    /// Lent chat a hook never confirmed goes back to the front of the queue,
+    /// in the order it came, to be pasted or taken again.
+    fn reclaim_lent(&mut self) {
+        let now = Instant::now();
+        if !self.channel_lent.iter().any(|l| l.2 <= now) {
+            return;
+        }
+        let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.channel_lent)
+            .into_iter()
+            .partition(|l| l.2 <= now);
+        self.channel_lent = kept;
+        let mut back: Vec<String> = Vec::new();
+        for (id, batch, _) in due {
+            self.logf(&format!(
+                "channel #{id} not confirmed; {} back in the queue",
+                batch.len()
+            ));
+            back.extend(batch);
+        }
+        for msg in back.into_iter().rev() {
+            self.channel_queue.push_front(msg);
+        }
     }
 
     /// v0 dvtm's warren_sync_name: mirror Claude's terminal title into the

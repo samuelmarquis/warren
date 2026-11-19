@@ -4905,3 +4905,113 @@ fn every_agent_starts_with_the_machines_env_but_warrens_own_win() {
     assert!(!out.status.success(), "{said}");
     assert!(said.contains("env.json"), "and says which file: {said}");
 }
+
+fn push_chat(sock: &Path, text: &str) {
+    let mut v = Viewer::connect(sock);
+    v.send(&ToDaemon::ChannelPush(format!(
+        "<channel source=\"warren-matrix\">{text}</channel>"
+    )));
+}
+
+/// `TakeChannel`, as an Antigravity hook sends it: the lent batch and its id.
+fn take_chat(sock: &Path) -> (u64, Vec<String>) {
+    let mut v = Viewer::connect(sock);
+    v.send(&ToDaemon::TakeChannel);
+    match v.await_frame(3_000, |m| matches!(m, ToClient::ChannelLent { .. })) {
+        Some(ToClient::ChannelLent { id, batch }) => (id, batch),
+        other => panic!("no ChannelLent: {other:?}"),
+    }
+}
+
+fn new_agy(home: &TestHome, name: &str, agent_cmd: &str, env: &[(&str, &str)]) -> PathBuf {
+    let mut cmd = home.warren(agent_cmd);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.args(["new", name, "--kind=agy"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    home.sock(name)
+}
+
+#[test]
+fn chat_a_hook_took_but_never_confirmed_goes_back_in_the_queue() {
+    let home = TestHome::new("lend");
+    let sock = new_agy(&home, "lender", "cat", &[("WARREN_CHANNEL_LEND_MS", "600")]);
+    // Mid-turn: nothing is pasted, so the hooks are the only way out.
+    hook(&sock, "working", "conv-l");
+    push_chat(&sock, "first");
+    push_chat(&sock, "second");
+    std::thread::sleep(Duration::from_millis(200));
+
+    let (id, batch) = take_chat(&sock);
+    assert_ne!(id, 0);
+    assert_eq!(batch.len(), 2, "{batch:?}");
+    // Lent: nothing more to take until it comes back.
+    assert_eq!(take_chat(&sock), (0, vec![]));
+
+    // Never confirmed: it is back, in order, ahead of anything newer.
+    std::thread::sleep(Duration::from_millis(900));
+    push_chat(&sock, "third");
+    std::thread::sleep(Duration::from_millis(200));
+    let (id2, again) = take_chat(&sock);
+    assert_ne!(id2, 0);
+    assert_eq!(again.len(), 3, "{again:?}");
+    assert!(
+        again[0].contains("first") && again[1].contains("second") && again[2].contains("third")
+    );
+
+    // Confirmed: gone for good.
+    let mut v = Viewer::connect(&sock);
+    v.send(&ToDaemon::AckChannel(id2));
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(take_chat(&sock), (0, vec![]));
+}
+
+#[test]
+fn chat_waits_for_a_draft_being_written_and_clears_one_left_alone() {
+    let home = TestHome::new("draft");
+    // Raw, so every byte the daemon types is shown (cat -v) rather than acted
+    // on by the line discipline; bracketed paste on, as Antigravity's prompt has.
+    let sock = new_agy(
+        &home,
+        "drafty",
+        "stty raw -echo; printf '\\033[?2004hready\\r\\n'; cat -v",
+        &[("WARREN_CHANNEL_TYPING_MS", "1500")],
+    );
+    assert!(wait_for_screen(&sock, "ready", 5_000));
+    hook(&sock, "waiting", "conv-d");
+    let (mut viewer, _) = Viewer::attach(&sock, 120, 24);
+
+    // A paste counts as a draft, as typing does.
+    viewer.send(&ToDaemon::Input(proto::b64_encode(
+        b"\x1b[200~half a thought\x1b[201~",
+    )));
+    push_chat(&sock, "hi-drafty");
+    std::thread::sleep(Duration::from_millis(1_000));
+    assert!(
+        !screen_of(&sock)
+            .split_whitespace()
+            .collect::<String>()
+            .contains("hi-drafty"),
+        "not while it is being written"
+    );
+
+    // Left alone past the quiet time: cleared (End, then ctrl-u), then the
+    // chat goes in on its own.
+    // (Compared without whitespace: the paste wraps where the screen ends.)
+    let flat_screen = || screen_of(&sock).split_whitespace().collect::<String>();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !flat_screen().contains("hi-drafty") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let screen = screen_of(&sock);
+    let flat = flat_screen();
+    let draft = flat.find("halfathought").expect("draft on screen");
+    let clear = flat.find("^[[F^U^U").expect("cleared with End + ctrl-u");
+    let chat = flat.find("hi-drafty").unwrap();
+    assert!(draft < clear && clear < chat, "{screen}");
+}

@@ -232,6 +232,13 @@ pub enum ToDaemon {
     /// `PreInvocation` / `PostInvocation` / `Stop`), answered with one
     /// `ChannelBatch` frame before closing.
     DrainChannel,
+    /// Like `DrainChannel`, but the batch is only lent: answered with
+    /// `ChannelLent`, and back at the front of the queue unless `AckChannel`
+    /// with its id arrives soon after — so a hook that dies, times out, or
+    /// never hands it on loses nothing.
+    TakeChannel,
+    /// The lent batch with this id reached the harness.
+    AckChannel(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,6 +277,12 @@ pub enum ToClient {
     },
     /// Reply to `DrainChannel`: the queued `<channel …>` events, in order.
     ChannelBatch(Vec<String>),
+    /// Reply to `TakeChannel`: the queued events, in order, and the id to
+    /// acknowledge them by. An empty batch has nothing to acknowledge.
+    ChannelLent {
+        id: u64,
+        batch: Vec<String>,
+    },
 }
 
 // ------------------------------------------------------------------- framing
