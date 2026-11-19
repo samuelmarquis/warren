@@ -134,7 +134,11 @@ function asChannelEvent(params: any, source: string = SERVER): string {
 	const attrs = Object.entries(meta)
 		.map(([k, v]) => ` ${k}="${esc(v)}"`)
 		.join("");
-	return `<channel source="${source}"${attrs}>${params?.content ?? ""}</channel>`;
+	// Chat text is the sender's: a message that could close its own tag could
+	// open another, with any sender and no trusted="false". Only the tag is
+	// made inert; everything else (TeX's < included) stays as written.
+	const body = String(params?.content ?? "").replace(/<(?=\/?channel)/gi, "&lt;");
+	return `<channel source="${source}"${attrs}>${body}</channel>`;
 }
 
 /** A freeform matrix_reply input: "ROOM [REPLY_TO]\nTEXT", the text untouched. */
