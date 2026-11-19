@@ -539,6 +539,17 @@ What an agent was, for restoring it.
 .I ~/.warren/hooks.json
 Claude Code hook settings, regenerated on spawn.
 .TP
+.I ~/.warren/env.json
+Optional: environment variables every agent on this machine starts with, as
+a JSON object of names to string (or number) values, whatever its harness.
+It is read at each start, so a change reaches an agent the next time it
+wakes.
+Warren's own variables
+.RB ( TERM ,
+.BR WARREN_* )
+win over it, and a file that is not such an object stops the start with
+an error rather than start the agent without it.
+.TP
 .I ~/.warren/hosts
 Other machines.
 .TP

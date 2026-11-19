@@ -4873,3 +4873,35 @@ fn agy_matrix_push_drains_mid_turn_and_wakes_idle_prompt() {
     drop(mcp_in);
     let _ = mcp.wait();
 }
+
+#[test]
+fn every_agent_starts_with_the_machines_env_but_warrens_own_win() {
+    let home = TestHome::new("env");
+    std::fs::write(
+        home.dir.join("env.json"),
+        r#"{"WARREN_TEST_FLAG": "1", "WARREN_TEST_N": 7, "WARREN_AGENT": "not-this"}"#,
+    )
+    .unwrap();
+    new_agent(
+        &home,
+        "envy",
+        "printf 'flag=%s n=%s agent=%s\\n' \"$WARREN_TEST_FLAG\" \"$WARREN_TEST_N\" \"$WARREN_AGENT\"; cat",
+    );
+    let sock = home.sock("envy");
+    assert!(
+        wait_for_screen(&sock, "flag=1 n=7 agent=envy", 5_000),
+        "{}",
+        screen_of(&sock)
+    );
+
+    // A file that cannot be read as names to values stops the start.
+    std::fs::write(home.dir.join("env.json"), r#"["WARREN_TEST_FLAG=1"]"#).unwrap();
+    let out = home.warren("cat").args(["new", "broken"]).output().unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("env.json"), "and says which file: {said}");
+}

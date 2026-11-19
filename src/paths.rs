@@ -58,6 +58,11 @@ pub fn hooks_json() -> PathBuf {
     home().join("hooks.json")
 }
 
+/// Environment variables every agent on this machine starts with.
+pub fn agent_env_json() -> PathBuf {
+    home().join("env.json")
+}
+
 /// Session-scoped settings file passed to `agy --settings`.
 pub fn agy_settings_json(autonomous: bool) -> PathBuf {
     if autonomous {

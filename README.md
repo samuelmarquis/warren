@@ -577,6 +577,8 @@ socket, and it always exits 0 — a wedged daemon can never stall Claude.
 ~/.warren/notes/<name>.json  what an agent was, for restoring it after a restart
 ~/.warren/hooks.json        Claude Code hook settings (regenerated on spawn)
 ~/.warren/agy-settings.json Antigravity session settings (regenerated on spawn)
+~/.warren/env.json          optional: {"NAME": "value"} every agent starts with,
+                            read at each start (so from its next wake)
 ~/.warren/hosts             optional: ssh destinations whose agents join the sidebar
 ~/.warren/ssh/              ssh's shared connection sockets, one per host
 ~/.warren/matrix.json       optional: chat setup (see Chat)

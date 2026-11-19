@@ -295,6 +295,10 @@ impl Spawn {
                 .with_context(|| format!("agent directory {}", self.dir))?;
         }
         let cmd = self.command(mode, sid)?;
+        // The machine's variables first, so warren's own (TERM, WARREN_*)
+        // win over them.
+        let mut env = machine_env()?;
+        env.extend(self.env.clone());
         let window_size = WindowSize {
             num_lines: rows,
             num_cols: cols,
@@ -305,10 +309,32 @@ impl Spawn {
             shell: Some(Shell::new(self.shell.clone(), vec!["-c".into(), cmd])),
             working_directory: Some(self.dir.clone().into()),
             drain_on_exit: false,
-            env: self.env.clone(),
+            env,
         };
         tty::new(&options, window_size, 0).context("spawning agent pty")
     }
+}
+
+/// `~/.warren/env.json`, `{"NAME": "value", ...}`: what every agent on this
+/// machine starts with, whatever its harness. Read at each start, so a change
+/// reaches an agent the next time it wakes. A file that does not say what it
+/// means stops the start, out loud, rather than start the agent without it.
+fn machine_env() -> Result<HashMap<String, String>> {
+    let path = crate::paths::agent_env_json();
+    let body = match std::fs::read(&path) {
+        Ok(body) => body,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let vars: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&body)
+        .with_context(|| format!("{} is not a JSON object of names to values", path.display()))?;
+    vars.into_iter()
+        .map(|(name, value)| match value {
+            serde_json::Value::String(s) => Ok((name, s)),
+            serde_json::Value::Number(n) => Ok((name, n.to_string())),
+            other => anyhow::bail!("{}: {name} is {other}, not a string", path.display()),
+        })
+        .collect()
 }
 
 struct Daemon {
