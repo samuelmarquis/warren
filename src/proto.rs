@@ -239,6 +239,10 @@ pub enum ToDaemon {
     TakeChannel,
     /// The lent batch with this id reached the harness.
     AckChannel(u64),
+    /// Matrix `event_id`s already returned to the agent in a completed
+    /// `fetch_messages` tool response: drop any matching event sitting in the
+    /// channel queue and ignore later pushes of the same event.
+    ChannelSeen(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,6 +440,7 @@ mod tests {
             ToDaemon::Kill,
             ToDaemon::Sleep,
             ToDaemon::Wake,
+            ToDaemon::ChannelSeen(vec!["$ev1".into(), "$ev2".into()]),
         ];
         let mut dec = FrameDecoder::new();
         for m in &msgs {

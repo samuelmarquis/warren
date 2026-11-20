@@ -18,8 +18,9 @@
 //! All of it is off unless `~/.warren/matrix.json` exists. The channel's own
 //! state for an agent lives in `~/.warren/matrix/NAME/`.
 
-use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
@@ -836,6 +837,202 @@ pub(crate) fn defuse_channel_tags(text: &str) -> String {
     out
 }
 
+/// Maximum Matrix `event_id`s remembered per agent/bridge for `fetch_messages`
+/// deduplication, so long-lived sessions never grow unbounded memory.
+pub(crate) const SEEN_EVENTS_CAP: usize = 1024;
+
+#[derive(Default)]
+pub(crate) struct SeenEvents {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl SeenEvents {
+    pub(crate) fn insert(&mut self, id: String) {
+        if id.is_empty() {
+            return;
+        }
+        if self.set.contains(&id) {
+            if let Some(pos) = self.order.iter().position(|x| x == &id) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(id);
+            return;
+        }
+        if self.order.len() >= SEEN_EVENTS_CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.set.remove(&oldest);
+        }
+        self.set.insert(id.clone());
+        self.order.push_back(id);
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.order.clear();
+        self.set.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.order.len()
+    }
+}
+
+/// Extract the Matrix `event_id` attribute from a `<channel source="warren-matrix" …>`
+/// message, reading only the opening tag's quoted attributes (so `>` inside a
+/// quoted attribute or `event_id="…"` inside the message body never confuses it).
+pub(crate) fn channel_event_id(xml: &str) -> Option<String> {
+    let mut rest = xml.strip_prefix("<channel")?.trim_start();
+    let mut source: Option<String> = None;
+    let mut event_id: Option<String> = None;
+    while !rest.is_empty() {
+        if rest.starts_with('>') || rest.starts_with("/>") {
+            break;
+        }
+        let eq = rest.find('=')?;
+        let key = rest[..eq].trim();
+        if key.is_empty() || key.bytes().any(|b| b.is_ascii_whitespace()) {
+            return None;
+        }
+        let after_eq = rest[eq + 1..].strip_prefix('"')?;
+        let end_quote = after_eq.find('"')?;
+        let raw_val = &after_eq[..end_quote];
+        let unesc = || raw_val.replace("&quot;", "\"").replace("&amp;", "&");
+        match key {
+            "source" => source = Some(unesc()),
+            "event_id" => event_id = Some(unesc()),
+            _ => {}
+        }
+        rest = after_eq[end_quote + 1..].trim_start();
+    }
+    if source.as_deref() != Some(SERVER) {
+        return None;
+    }
+    event_id.filter(|id| !id.is_empty())
+}
+
+/// Event IDs of messages actually returned in a `fetch_messages` tool result.
+///
+/// `matrix_channel.py` formats each returned message (`fetch_line`) as:
+/// `<iso-ts> <sender> (<displayname>)[ [<kind>: untrusted]] $<event_id>: <body>`
+/// Header, `(no messages)`, `cursor:` and `read marker` lines never start with
+/// an ISO timestamp, so filtered-out events that only moved `cursor:` are not
+/// marked seen, and `$…` TeX or quoted IDs inside message bodies are ignored.
+pub(crate) fn fetched_event_ids(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(eid) = parse_fetch_line_event_id(line) {
+            out.push(eid.to_string());
+        }
+    }
+    out
+}
+
+fn parse_fetch_line_event_id(line: &str) -> Option<&str> {
+    let b = line.as_bytes();
+    if b.len() < 26 {
+        return None;
+    }
+    let digits = |lo: usize, hi: usize| b[lo..hi].iter().all(u8::is_ascii_digit);
+    if !(digits(0, 4)
+        && b[4] == b'-'
+        && digits(5, 7)
+        && b[7] == b'-'
+        && digits(8, 10)
+        && b[10] == b'T'
+        && digits(11, 13)
+        && b[13] == b':'
+        && digits(14, 16)
+        && b[16] == b':'
+        && digits(17, 19))
+    {
+        return None;
+    }
+    let after_sec = &line[19..];
+    let sp_tz = after_sec.find(' ')?;
+    let tz = &after_sec[..sp_tz];
+    let valid_tz = tz == "Z"
+        || (tz.len() == 6
+            && matches!(tz.as_bytes()[0], b'+' | b'-')
+            && tz.as_bytes()[1..3].iter().all(u8::is_ascii_digit)
+            && tz.as_bytes()[3] == b':'
+            && tz.as_bytes()[4..6].iter().all(u8::is_ascii_digit));
+    if !valid_tz {
+        return None;
+    }
+    let after_ts = &after_sec[sp_tz + 1..];
+    let sp_who = after_ts.find(' ')?;
+    let who = &after_ts[..sp_who];
+    if who.is_empty() || !(who.starts_with('@') || who == "?") {
+        return None;
+    }
+    let rest = after_ts[sp_who + 1..].strip_prefix('(')?;
+    for (idx, _) in rest.match_indices(')') {
+        let after_paren = &rest[idx + 1..];
+        let after_tag = if let Some(tag_body) = after_paren.strip_prefix(" [") {
+            match tag_body.find(']') {
+                Some(close) if tag_body[..close].ends_with(": untrusted") => &tag_body[close + 1..],
+                _ => continue,
+            }
+        } else {
+            after_paren
+        };
+        let Some(after_sp) = after_tag.strip_prefix(' ') else {
+            continue;
+        };
+        if !after_sp.starts_with('$') {
+            continue;
+        }
+        let Some(colon) = after_sp.find(": ") else {
+            continue;
+        };
+        let eid = &after_sp[..colon];
+        if eid.len() > 1 && !eid.bytes().any(|c| c.is_ascii_whitespace()) {
+            return Some(eid);
+        }
+    }
+    None
+}
+
+pub(crate) fn fetch_response_event_ids(msg: &Value) -> Vec<String> {
+    if msg.get("error").is_some() {
+        return Vec::new();
+    }
+    let Some(result) = msg.get("result") else {
+        return Vec::new();
+    };
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        return Vec::new();
+    }
+    let Some(content) = result.get("content").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in content {
+        if item.get("type").and_then(Value::as_str) == Some("text")
+            && let Some(text) = item.get("text").and_then(Value::as_str)
+        {
+            out.extend(fetched_event_ids(text));
+        }
+    }
+    out
+}
+
+fn stdout_alive(out: &std::io::StdoutLock<'_>) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: out.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc >= 0 && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) == 0
+}
+
 fn send_channel_push(sock: &str, xml: String) {
     let Ok(mut stream) = UnixStream::connect(sock) else {
         return;
@@ -843,6 +1040,19 @@ fn send_channel_push(sock: &str, xml: String) {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
     if let Ok(frame) = proto::encode_frame(&ToDaemon::ChannelPush(xml)) {
         let _ = stream.write_all(&frame);
+    }
+}
+
+fn send_channel_seen(sock: &str, ids: Vec<String>) {
+    let Ok(mut stream) = UnixStream::connect(sock) else {
+        return;
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    if let Ok(frame) = proto::encode_frame(&ToDaemon::ChannelSeen(ids))
+        && stream.write_all(&frame).is_ok()
+    {
+        let _ = stream.read(&mut [0u8; 1]);
     }
 }
 
@@ -911,6 +1121,8 @@ struct BridgeState {
     child_in: Option<ChildStdin>,
     child_pid: Option<u32>,
     init_params: Option<Value>,
+    pending_fetches: VecDeque<Value>,
+    seen_events: SeenEvents,
     stopping: bool,
 }
 
@@ -923,6 +1135,8 @@ fn bridge_mcp(agent: &str, server: &str, spec: McpSpec) -> Result<()> {
         child_in: None,
         child_pid: None,
         init_params: None,
+        pending_fetches: VecDeque::new(),
+        seen_events: SeenEvents::default(),
         stopping: false,
     }));
 
@@ -985,6 +1199,7 @@ fn bridge_mcp(agent: &str, server: &str, spec: McpSpec) -> Result<()> {
                     if trimmed.is_empty() {
                         continue;
                     }
+                    let mut fetched_ids = Vec::new();
                     if let Ok(msg) = serde_json::from_str::<Value>(trimmed) {
                         // Internal re-init handshake after a channel restart.
                         if msg.get("id").and_then(Value::as_str) == Some(REINIT_ID) {
@@ -1012,8 +1227,16 @@ fn bridge_mcp(agent: &str, server: &str, spec: McpSpec) -> Result<()> {
                         if msg.get("method").and_then(Value::as_str)
                             == Some("notifications/claude/channel")
                         {
-                            if let Some(sock) = &sock {
-                                let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                            let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                            let already_seen = server_name == SERVER
+                                && params
+                                    .pointer("/meta/event_id")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .is_some_and(|eid| {
+                                        state_sup.lock().unwrap().seen_events.contains(eid)
+                                    });
+                            if !already_seen && let Some(sock) = &sock {
                                 send_channel_push(sock, as_channel_event(&server_name, &params));
                             }
                             continue;
@@ -1034,9 +1257,37 @@ fn bridge_mcp(agent: &str, server: &str, spec: McpSpec) -> Result<()> {
                             }
                             continue;
                         }
+                        if server_name == SERVER && msg.get("method").is_none() {
+                            let matched =
+                                msg.get("id").filter(|v| !v.is_null()).is_some_and(|id| {
+                                    let mut st = state_sup.lock().unwrap();
+                                    if let Some(pos) =
+                                        st.pending_fetches.iter().position(|x| x == id)
+                                    {
+                                        st.pending_fetches.remove(pos);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                            if matched {
+                                fetched_ids = fetch_response_event_ids(&msg);
+                            }
+                        }
                     }
                     let stdout = std::io::stdout();
                     let mut out_lock = stdout.lock();
+                    if !fetched_ids.is_empty() && stdout_alive(&out_lock) {
+                        {
+                            let mut st = state_sup.lock().unwrap();
+                            for id in &fetched_ids {
+                                st.seen_events.insert(id.clone());
+                            }
+                        }
+                        if let Some(sock) = &sock {
+                            send_channel_seen(sock, fetched_ids);
+                        }
+                    }
                     if writeln!(out_lock, "{trimmed}").is_err() || out_lock.flush().is_err() {
                         break;
                     }
@@ -1046,6 +1297,7 @@ fn bridge_mcp(agent: &str, server: &str, spec: McpSpec) -> Result<()> {
                 let mut st = state_sup.lock().unwrap();
                 st.child_in = None;
                 st.child_pid = None;
+                st.pending_fetches.clear();
                 if st.stopping {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -1069,16 +1321,29 @@ fn bridge_mcp(agent: &str, server: &str, spec: McpSpec) -> Result<()> {
         if trimmed.is_empty() {
             continue;
         }
+        let mut fetch_id: Option<Value> = None;
         if let Ok(msg) = serde_json::from_str::<Value>(trimmed) {
             if msg.get("method").and_then(Value::as_str) == Some("initialize") {
                 state.lock().unwrap().init_params = msg.get("params").cloned();
+            } else if server == SERVER
+                && msg.get("method").and_then(Value::as_str) == Some("tools/call")
+                && msg.pointer("/params/name").and_then(Value::as_str) == Some("fetch_messages")
+            {
+                fetch_id = msg.get("id").filter(|v| !v.is_null()).cloned();
             }
         }
         // Wait briefly on startup if the supervisor is still spawning the child.
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let mut st = state.lock().unwrap();
-            if let Some(w) = st.child_in.as_mut() {
+            if st.child_in.is_some() {
+                if let Some(id) = fetch_id.take() {
+                    if st.pending_fetches.len() >= 64 {
+                        st.pending_fetches.pop_front();
+                    }
+                    st.pending_fetches.push_back(id);
+                }
+                let w = st.child_in.as_mut().unwrap();
                 let _ = writeln!(w, "{trimmed}");
                 let _ = w.flush();
                 break;
@@ -1266,5 +1531,84 @@ mod tests {
         assert!(hooks["warren-matrix"]["PostInvocation"].is_array());
         assert!(hooks["warren-matrix"]["Stop"].is_array());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fetch_messages_parser_extracts_only_returned_message_event_ids() {
+        let out = "\
+#lobby:example.org (!room:example.org), the latest 4, oldest first:
+2026-11-20T22:35:00+00:00 @alice:example.org (Alice) $msgA_v4+hash/1: check $x$: first line
+continuation with $fake: not a message header
+2026-11-20T22:35:02+00:00 @ada.host:example.org (ada (helper)) [roster: untrusted] $msgB: check reply to $unseen: ok
+2026-11-20T22:35:03+00:00 @old:example.org:8448 ((Old) [away]) $143273582443PhrSn:example.org:8448: v1 id: works
+2026-11-20T22:35:04Z ? (unknown) [not allowlisted: untrusted] $msgD_empty: 
+cursor: $filtered_out_cursor | more after it: no
+read marker now at $filtered_out_cursor";
+        assert_eq!(
+            fetched_event_ids(out),
+            vec![
+                "$msgA_v4+hash/1",
+                "$msgB",
+                "$143273582443PhrSn:example.org:8448",
+                "$msgD_empty",
+            ]
+        );
+
+        // Errors and empty responses never mark anything seen.
+        let err_resp = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": {
+                "isError": true,
+                "content": [{ "type": "text", "text": out }]
+            }
+        });
+        assert!(fetch_response_event_ids(&err_resp).is_empty());
+
+        let ok_resp = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": {
+                "content": [{ "type": "text", "text": out }]
+            }
+        });
+        assert_eq!(fetch_response_event_ids(&ok_resp).len(), 4);
+    }
+
+    #[test]
+    fn channel_event_id_reads_only_warren_matrix_tag_attributes() {
+        let params = json!({
+            "content": "body mentioning event_id=\"$in_body\"",
+            "meta": {
+                "sender_name": "Alice > all \"quoted\"",
+                "event_id": "$real&1",
+                "room": "!r:x",
+            }
+        });
+        let xml = as_channel_event(SERVER, &params);
+        assert_eq!(channel_event_id(&xml).as_deref(), Some("$real&1"));
+
+        // Sidecars and loop-guard notices without event_id are untouched.
+        let tb = as_channel_event("talkback", &params);
+        assert_eq!(channel_event_id(&tb), None);
+        let notice =
+            "<channel source=\"warren-matrix\" notice=\"loop_guard\">event_id=\"$x\"</channel>";
+        assert_eq!(channel_event_id(notice), None);
+    }
+
+    #[test]
+    fn seen_events_ring_is_bounded_and_refreshes_recency() {
+        let mut seen = SeenEvents::default();
+        for i in 0..SEEN_EVENTS_CAP {
+            seen.insert(format!("$ev-{i}"));
+        }
+        assert_eq!(seen.len(), SEEN_EVENTS_CAP);
+        // Refresh $ev-0 so $ev-1 becomes the oldest.
+        seen.insert("$ev-0".into());
+        seen.insert("$ev-overflow".into());
+        assert_eq!(seen.len(), SEEN_EVENTS_CAP);
+        assert!(seen.contains("$ev-0"), "refreshed entry stays");
+        assert!(!seen.contains("$ev-1"), "oldest unrefreshed entry evicted");
+        assert!(seen.contains("$ev-overflow"));
     }
 }

@@ -445,6 +445,9 @@ struct Daemon {
     /// Batches a hook took and has not confirmed yet: (id, events, due back).
     channel_lent: Vec<(u64, Vec<String>, Instant)>,
     next_lend: u64,
+    /// Matrix `event_id`s already delivered or returned via `fetch_messages`,
+    /// bounded so long-lived agents never grow unbounded memory.
+    channel_seen: crate::matrix::SeenEvents,
     /// Lines a viewer has typed or pasted into the prompt since its last
     /// turn began, so a stale draft can be cleared whole.
     draft_lines: usize,
@@ -601,6 +604,7 @@ pub fn run(args: DaemonArgs) -> Result<()> {
         channel_enter_at: None,
         channel_lent: Vec::new(),
         next_lend: 1,
+        channel_seen: crate::matrix::SeenEvents::default(),
         draft_lines: 0,
     };
 
@@ -1369,6 +1373,9 @@ impl Daemon {
                     }
                 } else if !sid.is_empty() && self.sid.as_deref() != Some(sid.as_str()) {
                     self.logf(&format!("session id: {sid}"));
+                    if self.sid.is_some() {
+                        self.channel_seen.clear();
+                    }
                     self.sid = Some(sid);
                     let update = ToClient::StateChanged(self.state());
                     self.broadcast(&update);
@@ -1403,8 +1410,25 @@ impl Daemon {
                     && xml.len() <= 256 * 1024
                     && self.channel_queue.len() < CHANNEL_QUEUE_CAP
                 {
-                    self.logf(&format!("channel push queued ({} bytes)", xml.len()));
-                    self.channel_queue.push_back(xml);
+                    let eid = crate::matrix::channel_event_id(&xml);
+                    if eid
+                        .as_deref()
+                        .is_some_and(|id| self.channel_seen.contains(id))
+                    {
+                        self.logf("channel push skipped (already seen)");
+                    } else if eid.as_deref().is_some_and(|id| {
+                        self.channel_queue
+                            .iter()
+                            .chain(self.channel_lent.iter().flat_map(|(_, b, _)| b.iter()))
+                            .any(|queued| {
+                                crate::matrix::channel_event_id(queued).as_deref() == Some(id)
+                            })
+                    }) {
+                        self.logf("channel push skipped (already queued)");
+                    } else {
+                        self.logf(&format!("channel push queued ({} bytes)", xml.len()));
+                        self.channel_queue.push_back(xml);
+                    }
                 }
             }
             ToDaemon::TakeChannel => {
@@ -1427,15 +1451,30 @@ impl Daemon {
                 conn.flush();
             }
             ToDaemon::AckChannel(id) => {
-                let before = self.channel_lent.len();
+                let mut acked = false;
+                for (lid, batch, _) in &self.channel_lent {
+                    if *lid == id {
+                        acked = true;
+                        for xml in batch {
+                            if let Some(eid) = crate::matrix::channel_event_id(xml) {
+                                self.channel_seen.insert(eid);
+                            }
+                        }
+                    }
+                }
                 self.channel_lent.retain(|l| l.0 != id);
-                if self.channel_lent.len() < before {
+                if acked {
                     self.logf(&format!("channel #{id} delivered"));
                 }
             }
             ToDaemon::DrainChannel => {
                 let batch: Vec<String> = self.channel_queue.drain(..).collect();
                 if !batch.is_empty() {
+                    for xml in &batch {
+                        if let Some(eid) = crate::matrix::channel_event_id(xml) {
+                            self.channel_seen.insert(eid);
+                        }
+                    }
                     self.logf(&format!("channel drained ({} messages)", batch.len()));
                 }
                 let reply = ToClient::ChannelBatch(batch);
@@ -1443,6 +1482,41 @@ impl Daemon {
                 send_to(conn, &reply);
                 conn.close_after_write = true;
                 conn.flush();
+            }
+            ToDaemon::ChannelSeen(ids) => {
+                let mut dropped = 0usize;
+                for id in ids {
+                    if id.len() <= 512 {
+                        self.channel_seen.insert(id);
+                    }
+                }
+                self.channel_queue.retain(|xml| {
+                    let seen = crate::matrix::channel_event_id(xml)
+                        .is_some_and(|id| self.channel_seen.contains(&id));
+                    if seen {
+                        dropped += 1;
+                    }
+                    !seen
+                });
+                for (_, batch, _) in &mut self.channel_lent {
+                    batch.retain(|xml| {
+                        let seen = crate::matrix::channel_event_id(xml)
+                            .is_some_and(|id| self.channel_seen.contains(&id));
+                        if seen {
+                            dropped += 1;
+                        }
+                        !seen
+                    });
+                }
+                self.channel_lent.retain(|(_, batch, _)| !batch.is_empty());
+                if dropped > 0 {
+                    self.logf(&format!(
+                        "channel seen: dropped {dropped} queued message(s) already returned by fetch_messages"
+                    ));
+                }
+                if let Some(conn) = self.conns.get_mut(&key) {
+                    conn.dead = true;
+                }
             }
         }
     }
@@ -1901,6 +1975,11 @@ impl Daemon {
             .collect();
         if body.trim().is_empty() {
             return;
+        }
+        for xml in &batch {
+            if let Some(eid) = crate::matrix::channel_event_id(xml) {
+                self.channel_seen.insert(eid);
+            }
         }
         self.logf(&format!("channel wake: pasting {} bytes", body.len()));
         if self.term.bracketed_paste() {

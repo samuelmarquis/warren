@@ -141,6 +141,31 @@ function asChannelEvent(params: any, source: string = SERVER): string {
 	return `<channel source="${source}"${attrs}>${body}</channel>`;
 }
 
+/** Event IDs actually returned in a `fetch_messages` tool result. */
+export function fetchedEventIds(text: string): string[] {
+	const ids: string[] = [];
+	for (const line of text.split("\n")) {
+		const m = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2}) (?:\?|@\S+) \(.+?\)(?: \[[^\]\n]+: untrusted\])? (\$[^\s]+?): /.exec(
+			line,
+		);
+		if (m) ids.push(m[1]);
+	}
+	return ids;
+}
+
+const SEEN_EVENTS_CAP = 1024;
+const seenEvents = new Set<string>();
+
+function markSeen(id: string) {
+	if (!id) return;
+	if (seenEvents.has(id)) seenEvents.delete(id);
+	else if (seenEvents.size >= SEEN_EVENTS_CAP) {
+		const oldest = seenEvents.values().next().value;
+		if (oldest !== undefined) seenEvents.delete(oldest);
+	}
+	seenEvents.add(id);
+}
+
 /** A freeform matrix_reply input: "ROOM [REPLY_TO]\nTEXT", the text untouched. */
 export function replyFromInput(input: string): { room: string; text: string; reply_to?: string } {
 	const nl = input.indexOf("\n");
@@ -154,8 +179,19 @@ export default function warrenMatrix(pi: ExtensionAPI) {
 	const spec = readSpec();
 	if (!spec) return;
 	const z = pi.zod;
+	let inFlightFetches = 0;
+	const heldDuringFetch: any[] = [];
 
 	function deliver(params: any, source: string = SERVER) {
+		if (source === SERVER) {
+			const eid = typeof params?.meta?.event_id === "string" ? params.meta.event_id : "";
+			if (eid && seenEvents.has(eid)) return;
+			if (inFlightFetches > 0 && heldDuringFetch.length < 128) {
+				heldDuringFetch.push(params);
+				return;
+			}
+			if (eid) markSeen(eid);
+		}
 		// "aside": between steps of whatever the agent is doing, without cutting
 		// a tool batch short; a turn of its own when it is idle.
 		pi.sendMessage(
@@ -294,12 +330,28 @@ export default function warrenMatrix(pi: ExtensionAPI) {
 				await start();
 				// A freeform call arrives as { input: "<the raw text>" }.
 				if (fromInput && typeof params?.input === "string") params = fromInput(params.input);
-				const res = await rpc("tools/call", { name, arguments: params ?? {} });
-				const content = res?.content ?? [{ type: "text", text: JSON.stringify(res) }];
-				if (res?.isError) {
-					throw new Error(content.map((c: any) => c.text ?? "").join("\n") || "the chat channel refused");
+				const isFetch = name === "fetch_messages";
+				if (isFetch) inFlightFetches++;
+				try {
+					const res = await rpc("tools/call", { name, arguments: params ?? {} });
+					const content = res?.content ?? [{ type: "text", text: JSON.stringify(res) }];
+					if (res?.isError) {
+						throw new Error(content.map((c: any) => c.text ?? "").join("\n") || "the chat channel refused");
+					}
+					if (isFetch) {
+						for (const part of content) {
+							if (part?.type === "text" && typeof part.text === "string") {
+								for (const id of fetchedEventIds(part.text)) markSeen(id);
+							}
+						}
+					}
+					return { content, details: {} };
+				} finally {
+					if (isFetch && --inFlightFetches === 0 && heldDuringFetch.length > 0) {
+						const pending = heldDuringFetch.splice(0, heldDuringFetch.length);
+						for (const p of pending) deliver(p);
+					}
 				}
-				return { content, details: {} };
 			},
 		});
 

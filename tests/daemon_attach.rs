@@ -4660,6 +4660,9 @@ fn agy_matrix_push_drains_mid_turn_and_wakes_idle_prompt() {
 
     // Outside warren (no WARREN_AGENT), `warren __mcp` is a zero-tool no-op.
     let mut noop = Command::new(BIN)
+        .env("WARREN_HOME", &home.dir)
+        .env_remove("WARREN_AGENT")
+        .env_remove("WARREN_SOCK")
         .args(["__mcp", "warren-matrix"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -5014,4 +5017,246 @@ fn chat_waits_for_a_draft_being_written_and_clears_one_left_alone() {
     let clear = flat.find("^[[F^U^U").expect("cleared with End + ctrl-u");
     let chat = flat.find("hi-drafty").unwrap();
     assert!(draft < clear && clear < chat, "{screen}");
+}
+
+#[test]
+fn fetch_messages_suppresses_duplicate_injection_without_dropping_newer_messages() {
+    use std::io::BufRead;
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TestHome::new("fetchdedup");
+    let gem_cfg = home.dir.join("gemini-config");
+    let log_path = home.dir.join("daemon.log");
+
+    let trig_a = home.dir.join("trig_a");
+    let trig_b = home.dir.join("trig_b");
+    let trig_b_late = home.dir.join("trig_b_late");
+    let trig_c = home.dir.join("trig_c");
+    let fake_channel = home.dir.join("fake_fetch_channel.sh");
+    std::fs::write(
+        &fake_channel,
+        format!(
+            "#!/bin/sh\n\
+             IFS= read -r _init\n\
+             printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":\"2025-06-18\",\"instructions\":\"Use matrix tools.\",\"capabilities\":{{\"tools\":{{}}}}}}}}'\n\
+             IFS= read -r _inited\n\
+             while [ ! -f '{a}' ]; do sleep 0.02; done\n\
+             printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/claude/channel\",\"params\":{{\"content\":\"message A\",\"meta\":{{\"room\":\"#lobby:x\",\"room_id\":\"!r:x\",\"sender\":\"@alice:x\",\"event_id\":\"$msg-a\"}}}}}}'\n\
+             while [ ! -f '{b}' ]; do sleep 0.02; done\n\
+             printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/claude/channel\",\"params\":{{\"content\":\"message B\",\"meta\":{{\"room\":\"#lobby:x\",\"room_id\":\"!r:x\",\"sender\":\"@alice:x\",\"event_id\":\"$msg-b\"}}}}}}'\n\
+             IFS= read -r _err_fetch\n\
+             printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"isError\":true,\"content\":[{{\"type\":\"text\",\"text\":\"fetch_messages failed: temporary error ($msg-b)\"}}]}}}}\x27\n\
+             IFS= read -r _ok_fetch\n\
+             printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"#lobby:x (!r:x), the latest 2, oldest first:\\n2026-11-20T22:35:00+00:00 @alice:x (Alice) $msg-a: message A\\n2026-11-20T22:35:05+00:00 @alice:x (Alice) $msg-b: message B\"}}]}}}}'\n\
+             while [ ! -f '{b_late}' ]; do sleep 0.02; done\n\
+             printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/claude/channel\",\"params\":{{\"content\":\"message B\",\"meta\":{{\"room\":\"#lobby:x\",\"room_id\":\"!r:x\",\"sender\":\"@alice:x\",\"event_id\":\"$msg-b\"}}}}}}'\n\
+             while [ ! -f '{c}' ]; do sleep 0.02; done\n\
+             printf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/claude/channel\",\"params\":{{\"content\":\"message C\",\"meta\":{{\"room\":\"#lobby:x\",\"room_id\":\"!r:x\",\"sender\":\"@alice:x\",\"event_id\":\"$msg-c\"}}}}}}'\n\
+             sleep 30\n",
+            a = trig_a.display(),
+            b = trig_b.display(),
+            b_late = trig_b_late.display(),
+            c = trig_c.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_channel, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::fs::write(
+        home.dir.join("matrix.json"),
+        format!(
+            r#"{{"channel":"{}","python":"/bin/sh","machine":"host","allowedUsers":["@alice:x"],"inviters":["@alice:x"]}}"#,
+            fake_channel.display()
+        ),
+    )
+    .unwrap();
+
+    let out = home
+        .warren("printf '\\033[?2004hready\\r\\n'; cat")
+        .env("WARREN_GEMINI_CONFIG", &gem_cfg)
+        .env("WARREN_LOG", &log_path)
+        .args(["new", "ada", "--kind=agy", "--matrix"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sock = home.sock("ada");
+
+    let ada_mat = home.dir.join("matrix").join("ada");
+    std::fs::create_dir_all(&ada_mat).unwrap();
+    std::fs::write(ada_mat.join("agy.on"), b"1\n").unwrap();
+    std::fs::write(
+        ada_mat.join("mcp.json"),
+        format!(
+            r#"{{"mcpServers":{{"warren-matrix":{{"command":"{}"}}}}}}"#,
+            fake_channel.display()
+        ),
+    )
+    .unwrap();
+
+    let mut mcp = Command::new(BIN)
+        .env("WARREN_HOME", &home.dir)
+        .env("WARREN_AGENT", "ada")
+        .env("WARREN_SOCK", &sock)
+        .args(["__mcp", "warren-matrix"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut mcp_in = mcp.stdin.take().unwrap();
+    let mut mcp_out = std::io::BufReader::new(mcp.stdout.take().unwrap());
+
+    mcp_in
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n",
+        )
+        .unwrap();
+    let mut line = String::new();
+    mcp_out.read_line(&mut line).unwrap();
+    assert!(line.contains("Use matrix tools."), "{line}");
+    mcp_in
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .unwrap();
+
+    // 1) Message A arrives while idle -> wakes the prompt and starts the turn!
+    let (mut viewer, _) = Viewer::attach(&sock, 100, 24);
+    hook(&sock, "waiting", "conv-dedup");
+    std::fs::write(&trig_a, b"1").unwrap();
+    let woke_a = viewer.await_frame(8_000, |m| match m {
+        ToClient::Damage { lines, .. } => lines
+            .iter()
+            .any(|(_, l)| screen_text(std::slice::from_ref(l)).contains("message A")),
+        ToClient::Snapshot { screen, .. } => screen_text(screen).contains("message A"),
+        _ => false,
+    });
+    assert!(
+        woke_a.is_some(),
+        "Message A should wake idle agent; screen:\n{}",
+        screen_of(&sock)
+    );
+    hook(&sock, "working", "conv-dedup");
+
+    // 2) Message B arrives mid-turn and is queued in the daemon for injection.
+    std::fs::write(&trig_b, b"1").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("channel push queued"))
+        .count()
+        < 2
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("channel push queued"))
+            .count()
+            >= 2,
+        "Message B should be queued in daemon before fetch_messages; log:\n{}",
+        std::fs::read_to_string(&log_path).unwrap_or_default()
+    );
+
+    // Failed fetch_messages (id=2) must NOT mark Message B as seen.
+    mcp_in
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_messages\",\"arguments\":{\"room\":\"#lobby:x\",\"limit\":5}}}\n",
+        )
+        .unwrap();
+    line.clear();
+    mcp_out.read_line(&mut line).unwrap();
+    assert!(line.contains("\"isError\":true"), "{line}");
+
+    // Successful fetch_messages(limit=5) (id=3) returns [A, B].
+    mcp_in
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"fetch_messages\",\"arguments\":{\"room\":\"#lobby:x\",\"limit\":5}}}\n",
+        )
+        .unwrap();
+    line.clear();
+    mcp_out.read_line(&mut line).unwrap();
+    assert!(
+        line.contains("$msg-a") && line.contains("$msg-b"),
+        "fetch_messages returned [A, B]: {line}"
+    );
+
+    // 3) Turn ends: injector sees B was already returned by fetch_messages and does NOT re-inject B!
+    let post = Command::new(BIN)
+        .env("WARREN_HOME", &home.dir)
+        .env("WARREN_AGENT", "ada")
+        .env("WARREN_SOCK", &sock)
+        .args(["hook", "agy-post"])
+        .output()
+        .unwrap();
+    let post_out = String::from_utf8_lossy(&post.stdout).trim().to_string();
+    assert_eq!(
+        post_out, "{}",
+        "B must not be injected in agy-post: {post_out}"
+    );
+
+    let stop = Command::new(BIN)
+        .env("WARREN_HOME", &home.dir)
+        .env("WARREN_AGENT", "ada")
+        .env("WARREN_SOCK", &sock)
+        .args(["hook", "agy-stop"])
+        .output()
+        .unwrap();
+    let stop_out = String::from_utf8_lossy(&stop.stdout).trim().to_string();
+    assert_eq!(
+        stop_out, "{\"decision\":\"stop\"}",
+        "B must not be injected in agy-stop: {stop_out}"
+    );
+
+    // Even if /sync delivers B after fetch_messages, B is still suppressed.
+    hook(&sock, "working", "conv-dedup");
+    std::fs::write(&trig_b_late, b"1").unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    let post_late = Command::new(BIN)
+        .env("WARREN_HOME", &home.dir)
+        .env("WARREN_AGENT", "ada")
+        .env("WARREN_SOCK", &sock)
+        .args(["hook", "agy-post"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&post_late.stdout).trim(),
+        "{}",
+        "late /sync push of B must also be suppressed"
+    );
+
+    // 4) Message C arrives AFTER fetch_messages -> C IS injected normally!
+    std::fs::write(&trig_c, b"1").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut c_injected = String::new();
+    while Instant::now() < deadline {
+        let stop_c = Command::new(BIN)
+            .env("WARREN_HOME", &home.dir)
+            .env("WARREN_AGENT", "ada")
+            .env("WARREN_SOCK", &sock)
+            .args(["hook", "agy-stop"])
+            .output()
+            .unwrap();
+        let s = String::from_utf8_lossy(&stop_c.stdout).trim().to_string();
+        if s.contains("message C") {
+            c_injected = s;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        c_injected.contains("\"decision\":\"continue\"")
+            && c_injected.contains("$msg-c")
+            && c_injected.contains("message C")
+            && !c_injected.contains("message B"),
+        "Message C should be injected normally without B, got: {c_injected}"
+    );
+
+    drop(mcp_in);
+    let _ = mcp.wait();
 }
