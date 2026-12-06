@@ -145,6 +145,16 @@ fn lend_for() -> Duration {
     tunable("WARREN_CHANNEL_LEND_MS", CHANNEL_LEND_FOR)
 }
 
+/// How long a daemon whose agent ended unasked waits for a SIGTERM of its
+/// own before it treats the agent as over. A machine going down signals
+/// every process at once; this only has to outlast the spread between them.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// SHUTDOWN_GRACE, or WARREN_SHUTDOWN_GRACE_MS (tests).
+fn shutdown_grace() -> Duration {
+    tunable("WARREN_SHUTDOWN_GRACE_MS", SHUTDOWN_GRACE)
+}
+
 /// STALE_WORKING, or WARREN_STALE_WORKING_MS (tests).
 fn stale_working() -> Duration {
     std::env::var("WARREN_STALE_WORKING_MS")
@@ -457,6 +467,10 @@ pub fn run(args: DaemonArgs) -> Result<()> {
     std::sync::LazyLock::force(&DAEMON_STARTED);
     // A dead viewer's socket must never kill us with SIGPIPE.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    // A SIGTERM must end us where we stand: it is how a shutdown keeps an
+    // agent's note (see the end of this function), so it may not arrive
+    // ignored from whatever started us.
+    unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
     // Still one thread: nothing else is reading the environment yet.
     for (key, _) in std::env::vars_os() {
         if key.to_str().is_some_and(inherited_session_var) {
@@ -629,6 +643,22 @@ pub fn run(args: DaemonArgs) -> Result<()> {
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = std::fs::remove_file(&sock);
+    // Not asked to end, and not plainly killed (stopped_by_signal is caught
+    // before here): the agent may still have been stopped by its machine
+    // going down. Antigravity answers SIGTERM and SIGHUP by exiting 0, which
+    // is also how it quits, so the status cannot tell. Our own SIGTERM is
+    // what can: a shutdown sends it to every process at once, and it ends
+    // this daemon (default action) during the wait, before anything is
+    // forgotten. The notes lock keeps a restore from reading the note
+    // meanwhile; it is let go however this process ends.
+    let _waited = if daemon.killed || daemon.quit.is_some() {
+        None
+    } else {
+        let lock = crate::record::lock();
+        daemon.logf("agent ended unasked: waiting in case the machine is going down");
+        std::thread::sleep(shutdown_grace());
+        lock
+    };
     // Ending on purpose is the difference between "this agent is over" and
     // "this machine stopped": only the first leaves nothing behind. A daemon
     // killed with its machine never reaches here, which is exactly what

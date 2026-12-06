@@ -635,6 +635,85 @@ fn an_agent_that_exits_by_itself_is_over() {
     );
 }
 
+/// Antigravity answers SIGTERM by exiting 0, the same as quitting. When a
+/// machine goes down its daemon is sent SIGTERM as well; that, not the exit
+/// status, is what has to keep the note. Left alone, the same exit still
+/// ends the agent, once the wait is over.
+#[test]
+fn an_agent_that_exits_0_when_the_machine_goes_down_keeps_its_note() {
+    let home = TestHome::new("agyshutdown");
+    let agy_like = "trap 'exit 0' TERM; while :; do sleep 0.2; done";
+    let start = |name: &str| {
+        let out = home
+            .warren(agy_like)
+            .env("WARREN_SHUTDOWN_GRACE_MS", "3000")
+            .args(["new", name])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let sock = home.sock(name);
+        let mut hook = Command::new(BIN)
+            .env("WARREN_SOCK", &sock)
+            .args(["hook", "waiting"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        hook.stdin
+            .take()
+            .unwrap()
+            .write_all(format!(r#"{{"session_id":"conv-{name}"}}"#).as_bytes())
+            .unwrap();
+        assert!(hook.wait().unwrap().success());
+        let note = home.dir.join("notes").join(format!("{name}.json"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !note.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(note.exists(), "{name} is written down");
+        let daemon = daemon_pid(name).expect("daemon pid");
+        let out = Command::new("pgrep").args(["-P", &daemon]).output().unwrap();
+        let agent = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .expect("agent pid")
+            .to_string();
+        (note, daemon, agent)
+    };
+    let gone = |pid: &str| !Command::new("kill").args(["-0", pid]).status().unwrap().success();
+    let term = |pid: &str| assert!(Command::new("kill").args(["-TERM", pid]).status().unwrap().success());
+
+    // Shutdown: the agent hears first and exits 0; its daemon hears a moment later.
+    let (note, daemon, agent) = start("downed");
+    term(&agent);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !gone(&agent) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(note.exists(), "an agent that exits 0 unasked is not forgotten at once");
+    term(&daemon);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !gone(&daemon) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(gone(&daemon), "the daemon's own SIGTERM ends it");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        std::fs::read_to_string(&note).unwrap_or_default().contains("conv-downed"),
+        "and the note is still there for the restart"
+    );
+
+    // Quit: the same exit with no shutdown behind it is the agent ending.
+    let (note, daemon, agent) = start("quitter");
+    term(&agent);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (note.exists() || !gone(&daemon)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!note.exists(), "once the wait is over the agent is over");
+    assert!(gone(&daemon), "and its daemon is gone");
+}
+
 #[test]
 fn keys_typed_at_a_sleeping_agent_land_in_the_resumed_one() {
     let home = TestHome::new("buffer");

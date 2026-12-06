@@ -390,6 +390,9 @@ every process at once, and claude, told to stop, exits cleanly — usually
 before its own daemon has heard anything. So an agent whose harness dies of
 a signal goes to sleep rather than ending, and keeps its note; only one that
 exits by itself (`/exit`), or is closed with `x` or `warren kill`, is over.
+Antigravity exits 0 when signalled, the same as quitting, so a daemon whose
+agent ends unasked waits five seconds before forgetting it: at shutdown its
+own SIGTERM arrives in that time and ends it with the note still in place.
 
 Claude Code deletes transcripts older than `cleanupPeriodDays` (30 by
 default) when it starts, and an agent left asleep past that has nothing to

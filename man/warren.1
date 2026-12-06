@@ -384,6 +384,9 @@ An agent whose harness is stopped by a signal (as at shutdown) goes to sleep
 and keeps its note; one that exits by itself, as with
 .BR /exit ,
 ends.
+Because Antigravity exits 0 when signalled, a daemon whose agent ends unasked
+waits five seconds before forgetting it; at shutdown the daemon's own SIGTERM
+arrives within that time and the note stays.
 .PP
 Claude Code deletes transcripts older than
 .B cleanupPeriodDays
