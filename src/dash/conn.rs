@@ -135,6 +135,7 @@ impl AgentConn {
                 power: Power::Awake,
                 session: None,
                 resumable: false,
+                kind: None,
             },
             state_rx: Instant::now(),
             output_rx: Instant::now(),

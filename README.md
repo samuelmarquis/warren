@@ -126,7 +126,7 @@ warren kill NAME       terminate an agent
 warren sleep NAME      stop its harness process, keep the agent (resumable)
                        --force: even mid-turn
 warren wake NAME       start it again on the same conversation
-warren set NAME [--dir=DIR [--move]] [--extra=ARGS] [--sys=PROMPT] [--matrix=on|off]
+warren set NAME [--dir=DIR [--move]] [--kind=KIND] [--extra=ARGS] [--sys=PROMPT] [--matrix=on|off]
                        change how an agent starts, from its next start on
                        (an empty --extra= or --sys= clears it)
 warren join NAME ROOM  invite an agent to a Matrix room (see Chat)
@@ -158,6 +158,14 @@ though, is keyed by directory: to give it the old directory's memories too,
 sleep it and run `warren set NAME --dir=… --move`, which moves the
 transcript to the new directory's folder and merges the old memories in
 (a file whose name is taken comes in as `<name>-<old dir>.md`), then wake it.
+
+To move an agent to another harness, sleep it and run `warren set NAME
+--kind=codex` (or `claude`, `omp`, `agy`), usually with the `--extra` the new
+one wants. It keeps its name, row, chat account and system prompt, and its
+next wake starts a new conversation, since no harness can open another's.
+Until the new harness names that conversation (Codex does so at the first
+prompt), the agent's note still holds the old one, so a restore after a
+crash in between brings back the old harness.
 
 ### Inside the dashboard
 

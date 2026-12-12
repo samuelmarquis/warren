@@ -650,7 +650,11 @@ fn an_agent_that_exits_0_when_the_machine_goes_down_keeps_its_note() {
             .args(["new", name])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let sock = home.sock(name);
         let mut hook = Command::new(BIN)
             .env("WARREN_SOCK", &sock)
@@ -671,7 +675,10 @@ fn an_agent_that_exits_0_when_the_machine_goes_down_keeps_its_note() {
         }
         assert!(note.exists(), "{name} is written down");
         let daemon = daemon_pid(name).expect("daemon pid");
-        let out = Command::new("pgrep").args(["-P", &daemon]).output().unwrap();
+        let out = Command::new("pgrep")
+            .args(["-P", &daemon])
+            .output()
+            .unwrap();
         let agent = String::from_utf8_lossy(&out.stdout)
             .split_whitespace()
             .next()
@@ -679,8 +686,22 @@ fn an_agent_that_exits_0_when_the_machine_goes_down_keeps_its_note() {
             .to_string();
         (note, daemon, agent)
     };
-    let gone = |pid: &str| !Command::new("kill").args(["-0", pid]).status().unwrap().success();
-    let term = |pid: &str| assert!(Command::new("kill").args(["-TERM", pid]).status().unwrap().success());
+    let gone = |pid: &str| {
+        !Command::new("kill")
+            .args(["-0", pid])
+            .status()
+            .unwrap()
+            .success()
+    };
+    let term = |pid: &str| {
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", pid])
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
 
     // Shutdown: the agent hears first and exits 0; its daemon hears a moment later.
     let (note, daemon, agent) = start("downed");
@@ -690,7 +711,10 @@ fn an_agent_that_exits_0_when_the_machine_goes_down_keeps_its_note() {
         std::thread::sleep(Duration::from_millis(50));
     }
     std::thread::sleep(Duration::from_millis(1000));
-    assert!(note.exists(), "an agent that exits 0 unasked is not forgotten at once");
+    assert!(
+        note.exists(),
+        "an agent that exits 0 unasked is not forgotten at once"
+    );
     term(&daemon);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !gone(&daemon) && Instant::now() < deadline {
@@ -699,7 +723,9 @@ fn an_agent_that_exits_0_when_the_machine_goes_down_keeps_its_note() {
     assert!(gone(&daemon), "the daemon's own SIGTERM ends it");
     std::thread::sleep(Duration::from_millis(500));
     assert!(
-        std::fs::read_to_string(&note).unwrap_or_default().contains("conv-downed"),
+        std::fs::read_to_string(&note)
+            .unwrap_or_default()
+            .contains("conv-downed"),
         "and the note is still there for the restart"
     );
 
@@ -5338,4 +5364,129 @@ fn fetch_messages_suppresses_duplicate_injection_without_dropping_newer_messages
 
     drop(mcp_in);
     let _ = mcp.wait();
+}
+
+/// A sleeping agent can change harness without being made again: its name,
+/// row, chat and the rest stay, and its next wake starts a new conversation
+/// in the new harness, since one cannot pick up another's. The note keeps
+/// the old conversation until the new harness names one.
+#[test]
+fn set_kind_moves_a_sleeping_agent_to_a_new_conversation_in_another_harness() {
+    let home = TestHome::new("setkind");
+    let dir = home.dir.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = home.dir.join("daemon.log");
+    let out = home
+        .warren("sleep 300")
+        .env("WARREN_LOG", &log)
+        .args(["new", "mono", dir.to_str().unwrap(), "--kind=omp"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sock = home.sock("mono");
+    let report = |sid: &str| {
+        let mut hook = Command::new(BIN)
+            .env("WARREN_SOCK", &sock)
+            .args(["hook", "waiting"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        hook.stdin
+            .take()
+            .unwrap()
+            .write_all(format!(r#"{{"session_id":"{sid}"}}"#).as_bytes())
+            .unwrap();
+        assert!(hook.wait().unwrap().success());
+    };
+    let note = home.dir.join("notes").join("mono.json");
+    let read_note = || std::fs::read_to_string(&note).unwrap_or_default();
+    let note_says = |what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !read_note().contains(what) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        read_note().contains(what)
+    };
+    report("conv-omp");
+    assert!(note_says("conv-omp"), "{}", read_note());
+    let set = |args: &[&str]| {
+        home.warren("unused")
+            .arg("set")
+            .arg("mono")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Running, it cannot become something else.
+    let out = set(&["--kind=codex"]);
+    assert!(!out.status.success(), "a running agent is refused");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("warren sleep mono"));
+    let out = set(&["--kind=gemini"]);
+    assert!(!out.status.success(), "and a harness warren does not know");
+
+    let mut viewer = Viewer::attach(&sock, 80, 10).0;
+    viewer.send(&ToDaemon::Sleep);
+    viewer
+        .await_frame(
+            10_000,
+            |m| matches!(m, ToClient::StateChanged(s) if s.power == Power::Asleep),
+        )
+        .expect("asleep");
+
+    let out = set(&["--kind=codex", "--extra=-m gpt-6.3-astra"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("runs codex (a new conversation)"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let switched = viewer.await_frame(5_000, |m| {
+        matches!(m, ToClient::StateChanged(s)
+            if s.kind.as_deref() == Some("codex") && s.session.is_none() && s.resumable)
+    });
+    assert!(
+        switched.is_some(),
+        "no conversation yet, and still wakeable"
+    );
+    assert!(
+        read_note().contains("\"omp\"") && read_note().contains("conv-omp"),
+        "the note keeps the old conversation until there is a new one: {}",
+        read_note()
+    );
+    let out = set(&["--kind=codex"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("already runs codex"));
+
+    // It wakes into a new conversation, not the newest one lying about.
+    let out = home
+        .warren("unused")
+        .args(["wake", "mono"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let logged = || std::fs::read_to_string(&log).unwrap_or_default();
+    while !logged().contains("wake: new") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(logged().contains("wake: new"), "{}", logged());
+
+    // The new harness names its conversation, and the note follows.
+    report("conv-codex");
+    assert!(note_says("conv-codex"), "{}", read_note());
+    assert!(read_note().contains("\"codex\""), "{}", read_note());
+    assert!(read_note().contains("-m gpt-6.3-astra"), "{}", read_note());
 }

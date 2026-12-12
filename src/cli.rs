@@ -743,8 +743,8 @@ pub fn cmd_power(args: &[String], wake: bool) -> Result<()> {
 /// `--move` (asleep only) moves the transcript to the new directory's folder
 /// and merges the old directory's memories into the new one's.
 pub fn cmd_set(args: &[String]) -> Result<()> {
-    let usage = "usage: warren set NAME [--dir=DIR [--move]] [--extra=ARGS] [--sys=PROMPT] [--matrix=on|off]  \
-                 (an empty --extra= or --sys= clears it)";
+    let usage = "usage: warren set NAME [--dir=DIR [--move]] [--kind=KIND] [--extra=ARGS] [--sys=PROMPT] \
+                 [--matrix=on|off]  (an empty --extra= or --sys= clears it)";
     let Some(raw) = args.iter().find(|a| !a.starts_with("--")) else {
         bail!(usage)
     };
@@ -755,6 +755,13 @@ pub fn cmd_set(args: &[String]) -> Result<()> {
             .map(str::to_string)
     };
     let (dir, extra, sys) = (flag("--dir="), flag("--extra="), flag("--sys="));
+    let kind =
+        match flag("--kind=") {
+            None => None,
+            Some(k) => Some(Kind::parse(&k).with_context(|| {
+                format!("unknown agent kind '{k}' (claude, omp, agy, or codex)")
+            })?),
+        };
     let carry = args.iter().any(|a| a == "--move");
     if carry && dir.is_none() {
         bail!("--move goes with --dir: it carries the conversation to the new directory");
@@ -765,7 +772,7 @@ pub fn cmd_set(args: &[String]) -> Result<()> {
         Some("off" | "no" | "false" | "0") => Some(false),
         Some(other) => bail!("--matrix is on or off, not '{other}'"),
     };
-    if dir.is_none() && extra.is_none() && sys.is_none() && matrix.is_none() {
+    if dir.is_none() && extra.is_none() && sys.is_none() && matrix.is_none() && kind.is_none() {
         bail!(usage);
     }
     if matrix == Some(true) && crate::matrix::config()?.is_none() {
@@ -787,13 +794,43 @@ pub fn cmd_set(args: &[String]) -> Result<()> {
     };
 
     let sock = crate::paths::sock_path(name);
-    let (meta, state) =
+    let (meta, mut state) =
         query_agent(&sock).with_context(|| format!("no live agent named '{name}'"))?;
-    if sys.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-        let kind = crate::record::all()
+    let was = state.kind.as_deref().and_then(Kind::parse).or_else(|| {
+        crate::record::all()
             .into_iter()
             .find(|n| n.name == name)
-            .and_then(|n| Kind::parse(&n.kind));
+            .and_then(|n| Kind::parse(&n.kind))
+    });
+    // A new harness cannot pick up the old one's conversation, so this
+    // starts a new one; and a running harness cannot become another, so only
+    // while asleep.
+    if let Some(k) = kind
+        && Some(k) == was
+        && dir.is_none()
+        && extra.is_none()
+        && sys.is_none()
+        && matrix.is_none()
+    {
+        println!("warren: '{name}' already runs {}", k.as_str());
+        return Ok(());
+    }
+    let kind = kind.filter(|k| Some(*k) != was);
+    if kind.is_some() {
+        // One still falling asleep gets a moment to finish.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while state.power == Power::Sleeping && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(250));
+            state = query_agent(&sock).map_or(state, |(_, s)| s);
+        }
+        if state.power != Power::Asleep {
+            bail!(
+                "'{name}' is running; `warren sleep {name}` first, then --kind (its next wake starts a new conversation)"
+            );
+        }
+    }
+    if sys.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        let kind = kind.or(was);
         if kind.is_some_and(|k| !k.has_sys()) {
             bail!(
                 "{} has no --sys flag — put workspace instructions in AGENTS.md or GEMINI.md instead",
@@ -848,6 +885,7 @@ pub fn cmd_set(args: &[String]) -> Result<()> {
         extra: extra.clone(),
         sys: sys.clone(),
         matrix,
+        kind: kind.map(|k| k.as_str().to_string()),
     };
     stream.write_all(&proto::encode_frame(&msg)?)?;
     drop(stream);
@@ -862,6 +900,25 @@ pub fn cmd_set(args: &[String]) -> Result<()> {
             None => true,
             Some(d) => query_agent(&sock).is_some_and(|(m, _)| &m.cwd == d),
         };
+        // A new harness has no conversation yet, so its note stays as it
+        // was until it does: what it runs is asked of the daemon instead,
+        // which an older one cannot answer.
+        let kind_ok = kind.is_none_or(|k| {
+            query_agent(&sock).is_some_and(|(_, s)| s.kind.as_deref() == Some(k.as_str()))
+        });
+        if kind.is_some() {
+            if kind_ok {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "'{name}' did not take --kind — its daemon predates it; \
+                     `warren renew {name}` first, then set it again"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
         // Its note says the rest, once it has one: an agent with no
         // conversation yet is not written down.
         let note = crate::record::all().into_iter().find(|n| n.name == name);
@@ -883,6 +940,7 @@ pub fn cmd_set(args: &[String]) -> Result<()> {
         std::thread::sleep(Duration::from_millis(50));
     };
     let what: Vec<String> = [
+        kind.map(|k| format!("runs {} (a new conversation)", k.as_str())),
         dir.as_ref().map(|d| format!("runs in {d}")),
         extra.as_ref().map(|e| match given(&Some(e.clone())) {
             Some(e) => format!("extra args: {e}"),

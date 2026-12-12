@@ -383,6 +383,10 @@ struct Daemon {
     sid: Option<String>,
     /// A newer id claude has reported but not yet written a transcript for.
     unwritten_sid: Option<String>,
+    /// The harness was changed while asleep: the next wake starts a new
+    /// conversation, not `--continue` (which would pick whichever of the new
+    /// harness's conversations here was last, someone else's included).
+    start_fresh: bool,
     /// When the current stop signal stops being polite (SIGTERM -> SIGKILL).
     sleep_deadline: Option<Instant>,
     /// When the last wake spawned, to catch a resume that dies on arrival.
@@ -567,6 +571,7 @@ pub fn run(args: DaemonArgs) -> Result<()> {
         },
         sid,
         unwritten_sid: None,
+        start_fresh: false,
         sleep_deadline: None,
         woke_at: None,
         tty,
@@ -1119,6 +1124,7 @@ impl Daemon {
         // reachable via WARREN_AGENT_CMD or a hookless agent) `--continue`
         // is the best available guess.
         let (mode, sid) = match self.sid.clone() {
+            None if self.start_fresh => ("new", None),
             // OMP names its session file as it starts but writes it only at
             // the first message, so an agent slept before anyone spoke to it
             // has nothing to resume — and nothing to lose by starting over.
@@ -1161,6 +1167,7 @@ impl Daemon {
             "wake: {mode} {}",
             sid.as_deref().unwrap_or("(no session id)")
         ));
+        self.start_fresh = false;
         self.tty = slave_tty(&mut pty);
         self.pty = Some(pty);
         self.pty_wants_write = false;
@@ -1336,8 +1343,37 @@ impl Daemon {
                 extra,
                 sys,
                 matrix,
+                kind,
             } => {
                 let given = |v: String| Some(v).filter(|v| !v.trim().is_empty());
+                match kind.as_deref().map(|k| (k, Kind::parse(k))) {
+                    None => {}
+                    Some((k, None)) => self.logf(&format!("harness: '{k}' is not one")),
+                    Some((_, Some(k))) if k == self.spawn.kind => {}
+                    // The running harness cannot become another one.
+                    Some((_, Some(_))) if self.pty.is_some() || self.power != Power::Asleep => {
+                        self.logf("harness: not changed, the agent is not asleep");
+                    }
+                    Some((_, Some(k))) => {
+                        self.logf(&format!(
+                            "harness: {} -> {} (a new conversation from the next wake)",
+                            self.spawn.kind.as_str(),
+                            k.as_str()
+                        ));
+                        // One harness cannot open another's conversation.
+                        // The note keeps the old one until the new harness
+                        // names its own: an agent is written down only with
+                        // a conversation to come back to.
+                        self.spawn.kind = k;
+                        self.sid = None;
+                        self.unwritten_sid = None;
+                        self.channel_seen.clear();
+                        self.hook = None;
+                        self.start_fresh = true;
+                        let update = ToClient::StateChanged(self.state());
+                        self.broadcast(&update);
+                    }
+                }
                 if let Some(dir) = dir {
                     self.logf(&format!("launch dir: {dir}"));
                     self.spawn.dir = dir.clone();
@@ -1750,9 +1786,10 @@ impl Daemon {
             ms_since_output: self.last_output.elapsed().as_millis() as u64,
             power: self.power,
             session: self.sid.clone(),
-            resumable: self.sid.is_some() || self.spawn.custom.is_some(),
+            resumable: self.sid.is_some() || self.spawn.custom.is_some() || self.start_fresh,
             background: self.background.clone(),
             daemon_started: *DAEMON_STARTED,
+            kind: Some(self.spawn.kind.as_str().to_string()),
         }
     }
 

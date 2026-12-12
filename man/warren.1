@@ -36,6 +36,8 @@ warren \- a colony of Claude Code, OMP, Antigravity, and Codex agents from one t
 .RB [ \-\-dir=\c
 .IR DIR
 .RB [ \-\-move ]]
+.RB [ \-\-kind=\c
+.IR KIND ]
 .RB [ \-\-extra=\c
 .IR ARGS ]
 .RB [ \-\-sys=\c
@@ -170,6 +172,12 @@ by directory.
 on a sleeping Claude agent) moves the transcript to the new directory's
 project folder and merges the old directory's memories into its own; a file
 whose name is taken, with other content, comes in renamed.
+.B \-\-kind
+(on a sleeping agent) moves it to another harness: the next wake starts a new
+conversation there, since no harness opens another's, and the agent keeps its
+name, row, chat account and system prompt.
+Its note keeps the old conversation until the new harness names one.
+A daemon that predates it says so; renew the agent first.
 .TP
 .BI "warren join " "NAME ROOM"
 Invite the agent to a Matrix room

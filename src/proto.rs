@@ -127,6 +127,10 @@ pub struct AgentState {
     /// predate it.
     #[serde(default)]
     pub daemon_started: u64,
+    /// The harness it runs (`claude`, `codex`, …). None from daemons that
+    /// predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 // --------------------------------------------------------------------- mouse
@@ -217,12 +221,16 @@ pub enum ToDaemon {
     /// `None` is left as it is; `Some("")` clears extra args or a prompt.
     /// Nothing restarts — a running agent picks these up when it next wakes.
     /// `matrix` turns the agent's chat on or off; absent from older senders.
+    /// `kind` changes the harness, only while asleep, and the next wake
+    /// starts a new conversation in it; a daemon older than it ignores it.
     SetLaunch {
         dir: Option<String>,
         extra: Option<String>,
         sys: Option<String>,
         #[serde(default)]
         matrix: Option<bool>,
+        #[serde(default)]
+        kind: Option<String>,
     },
     /// A pushed `<channel …>` message from `warren __mcp` (Matrix or a
     /// sidecar) for an Antigravity agent: wakes an idle prompt directly, or
@@ -482,6 +490,7 @@ mod tests {
                     resumable: true,
                     background: None,
                     daemon_started: 0,
+                    kind: Some("codex".into()),
                 },
             },
             ToClient::Damage {
@@ -502,6 +511,7 @@ mod tests {
                 resumable: true,
                 background: None,
                 daemon_started: 0,
+                kind: None,
             }),
             ToClient::Clipboard("aGVsbG8=".into()),
             ToClient::Exited { status: 0 },

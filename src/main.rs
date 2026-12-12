@@ -43,10 +43,12 @@ warren - a meta-harness for Claude Code, OMP, Antigravity, and Codex
                          stop the agent's harness process, keep the agent
                          (--force: even mid-turn, losing the turn)
   warren wake NAME       start it again on the same conversation
-  warren set NAME [--dir=DIR [--move]] [--extra=ARGS] [--sys=PROMPT] [--matrix=on|off]
+  warren set NAME [--dir=DIR [--move]] [--kind=KIND] [--extra=ARGS] [--sys=PROMPT] [--matrix=on|off]
                          change how an agent starts, from its next start on
                          (--move, while asleep: carry the conversation to DIR
-                         and merge the old directory's memories into DIR's)
+                         and merge the old directory's memories into DIR's;
+                         --kind, while asleep: another harness, from a new
+                         conversation)
   warren join NAME ROOM  invite an agent to a Matrix room (chat; see man warren)
   warren rename NAME NEW-NAME [--force]
                          give an agent a new name: the command line's, the
