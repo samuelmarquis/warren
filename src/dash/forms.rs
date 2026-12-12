@@ -42,7 +42,7 @@ pub const MODE_FORK: u8 = 3;
 const MODE_LABELS: [&str; 4] = ["new", "resume", "continue", "fork"];
 
 /// The harnesses the form offers, in the order it cycles them.
-pub const KINDS: [Kind; 3] = [Kind::Claude, Kind::Omp, Kind::Agy];
+pub const KINDS: [Kind; 4] = [Kind::Claude, Kind::Omp, Kind::Agy, Kind::Codex];
 
 /// A machine one hop away, answering a question the form asked it. Both
 /// kinds of job are polled, never waited on: the dashboard does not block on

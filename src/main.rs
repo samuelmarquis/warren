@@ -1,4 +1,4 @@
-//! warren - a meta-harness for Claude Code, OMP, and Antigravity.
+//! warren - a meta-harness for Claude Code, OMP, Antigravity, and Codex.
 //!
 //! One binary, several roles:
 //!   warren                 open the dashboard (stateless viewer; reconstructs from daemons)
@@ -9,7 +9,7 @@
 //!   warren wake NAME       respawn it on the same conversation
 //!   warren attach NAME     raw single-agent viewer
 //!   warren restore [NAME]  re-create agents that died with the machine, asleep
-//!   warren sessions [claude|omp|agy]  resumable sessions (id<TAB>mtime<TAB>cwd<TAB>title)
+//!   warren sessions [claude|omp|agy|codex]  resumable sessions (id<TAB>mtime<TAB>cwd<TAB>title)
 //!   warren hook STATE      called by Claude / Antigravity hooks; reports state to the daemon
 //!   warren __mcp SERVER    internal: Antigravity per-agent MCP and push-to-wake bridge
 //!   warren __daemon …      internal: the per-agent daemon process
@@ -33,10 +33,10 @@ mod spans;
 use anyhow::Result;
 
 const HELP: &str = "\
-warren - a meta-harness for Claude Code, OMP, and Antigravity
+warren - a meta-harness for Claude Code, OMP, Antigravity, and Codex
 
   warren                 open the dashboard, or rebuild the view if agents are running
-  warren new NAME [DIR] [COLOR 0-255] [new|resume|continue] [session-id] [--kind=claude|omp|agy]
+  warren new NAME [DIR] [COLOR 0-255] [new|resume|continue] [session-id] [--kind=claude|omp|agy|codex]
   warren ls              list agents and their status
   warren kill NAME       terminate an agent
   warren sleep NAME [--force]
@@ -60,7 +60,7 @@ warren - a meta-harness for Claude Code, OMP, and Antigravity
                          subagents (--renew: renew each instead)
   warren attach NAME     view a single agent raw (no sidebar)
   warren restore [NAME]  bring back agents this machine lost when it stopped (asleep)
-  warren sessions [KIND] list resumable sessions (claude, omp, or agy)
+  warren sessions [KIND] list resumable sessions (claude, omp, agy, or codex)
   warren help            show this help
 
 Agents run as independent daemons: the dashboard (and your SSH connection)

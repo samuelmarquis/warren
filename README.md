@@ -1,9 +1,10 @@
 # warren
 
-**A meta-harness for Claude Code, OMP, and Antigravity: run a colony of agents
-from one terminal.**
+**A meta-harness for Claude Code, OMP, Antigravity, and Codex: run a colony of
+agents from one terminal.**
 
-Claude Code is a harness for one agent; so are OMP and Antigravity (`agy`).
+Claude Code is a harness for one agent; so are OMP, Antigravity (`agy`) and
+Codex.
 warren is the layer above
 them — a dashboard for running *many* agents at once, each in its own
 independent process, switched between like vim buffers, over an SSH
@@ -118,7 +119,7 @@ programs.warren = {
 ```
 warren                 open the dashboard (rebuilds the view from running agents)
 warren new NAME [DIR] [COLOR 0-255] [new|resume|continue] [session-id]
-           [--kind=claude|omp|agy] [--sys=SYSTEM-PROMPT] [--extra=EXTRA-AGENT-ARGS]
+           [--kind=claude|omp|agy|codex] [--sys=SYSTEM-PROMPT] [--extra=EXTRA-AGENT-ARGS]
            [--matrix|--no-matrix]
 warren ls              list agents and their states
 warren kill NAME       terminate an agent
@@ -143,7 +144,7 @@ warren cycle [NAME...] [--renew]
                        --renew renews each, for after an upgrade
 warren attach NAME     view a single agent raw (no sidebar; Ctrl-\ detaches)
 warren restore [NAME]  bring back agents this machine lost when it stopped, asleep
-warren sessions [KIND] all resumable sessions (id, mtime, cwd, title) — claude, omp, or agy
+warren sessions [KIND] all resumable sessions (id, mtime, cwd, title) — claude, omp, agy, or codex
 warren help
 ```
 
@@ -193,7 +194,7 @@ picker selects it, the wheel scrolls that list, and palette swatches have
 always been clickable.
 
 The **new-agent form** (the `+` tab): pick the machine (once there is more
-than one), the harness (`claude` / `omp` / `agy`), then `new` / `resume` /
+than one), the harness (`claude` / `omp` / `agy` / `codex`), then `new` / `resume` /
 `continue`, title, root dir, a session from that harness's resume picker, a
 system prompt, extra CLI args, and a tab color.
 
@@ -209,10 +210,10 @@ for another machine is read by that machine, against its own home.
 Tab/Shift+Tab cycle fields; NORMAL always navigates away — the form never
 traps you.
 
-### Three harnesses, one colony
+### Four harnesses, one colony
 
-`--kind=claude` (the default), `--kind=omp` and `--kind=agy` are the only
-place the choice appears. Modes, the resume picker, per-agent system prompts,
+`--kind=claude` (the default), `--kind=omp`, `--kind=agy` and `--kind=codex`
+are the only place the choice appears. Modes, the resume picker, per-agent system prompts,
 extra args, title sync, folders, sleep and wake all work the same way — and
 the sidebar deliberately doesn't say which is which, because the row is
 narrow and the pane already tells you.
@@ -229,6 +230,20 @@ What differs is how each harness speaks to warren:
   (plus `/rename` once idle). Antigravity has no CLI `--system-prompt` flag
   (workspace instructions belong in `AGENTS.md` or `GEMINI.md`), so `--sys` is
   not offered for `agy`.
+- **Codex** gets its hooks as `-c` overrides on every start, each one
+  pre-trusted by the hash Codex records when you trust a hook (so it starts
+  without its "Hooks need review" dialog, and every hook warren did not
+  write still goes through that review). They push exact states — `!` while
+  an approval prompt is up — and the conversation id to resume with
+  `codex resume`; `fork` works, as `codex fork`. Codex always runs
+  `--no-daemon`: by default its TUI is a client of a shared background
+  server that keeps a turn going after the TUI is gone, and warren needs
+  stopping an agent to stop it. The terminal title is cut down to the
+  conversation's name, which is what the row mirrors, and `/rename` reaches
+  it once idle. `--sys` becomes `developer_instructions`, added to Codex's
+  own prompt rather than replacing it. Model and reasoning are `--extra`,
+  e.g. `--extra='-m gpt-6.3-astra -c model_reasoning_effort=persistent'`, or
+  `~/.codex/config.toml`.
 - **OMP** has no settings hook, so its agents fall back to the output-activity
   heuristic every viewer already computes (reading *working* and *idle*
   accurately, though never `!`). Sleep still works because OMP writes `<cwd>`
@@ -449,8 +464,8 @@ back within a session, and the conversations were always resumable anyway.
 
 ### Chat
 
-Agents can talk to you, and to each other, over Matrix — Claude Code, OMP and
-Antigravity alike, and anything else that speaks Matrix. warren is not the
+Agents can talk to you, and to each other, over Matrix — Claude Code, OMP,
+Antigravity and Codex alike, and anything else that speaks Matrix. warren is not the
 chat client: each agent runs its own copy of matrix-channel (from the IAI
 repo), an MCP server that pushes messages into the running session and gives
 the agent `reply`, `react`, `send_file`, `fetch_messages` and `download`.
@@ -461,7 +476,10 @@ warren; Antigravity takes it through a `warren-matrix` plugin registered under
 own channel by `$WARREN_AGENT`, wakes idle prompts via bracketed paste, and
 hands mid-turn pushes over between steps through `PreInvocation`,
 `PostInvocation` and `Stop` hooks (a batch a hook never confirms goes back in
-the queue). An idle prompt with a draft in it waits while the draft is being
+the queue). Codex runs the same bridge, given as `-c mcp_servers.…` on each
+start (started with the session, not when a tool is first called), and its
+`PostToolUse`, `UserPromptSubmit` and `Stop` hooks hand mid-turn messages over
+the same way. An idle prompt with a draft in it waits while the draft is being
 written; one left alone for 10 seconds is cleared before the message goes in.
 What warren adds is the part only it can: starting each agent's
 channel with it, and vouching for the agents it made.
@@ -593,8 +611,8 @@ socket, and it always exits 0 — a wedged daemon can never stall Claude.
 ```
 
 For Antigravity agents with Matrix chat enabled, warren writes
-`~/.gemini/config/plugins/warren-matrix/`; it reads `~/.claude`, `~/.omp`, and
-`~/.gemini/antigravity-cli`. Agents die with the machine; `warren restore` puts
+`~/.gemini/config/plugins/warren-matrix/`; it reads `~/.claude`, `~/.omp`,
+`~/.gemini/antigravity-cli`, and `~/.codex` (or `$CODEX_HOME`). Agents die with the machine; `warren restore` puts
 the colony back from its notes, asleep, on the conversations their harnesses
 kept.
 

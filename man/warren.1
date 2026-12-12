@@ -1,6 +1,6 @@
 .TH WARREN 1 2026-10-21 "warren" "User Commands"
 .SH NAME
-warren \- a colony of Claude Code, OMP, and Antigravity agents from one terminal
+warren \- a colony of Claude Code, OMP, Antigravity, and Codex agents from one terminal
 .SH SYNOPSIS
 .B warren
 .br
@@ -10,7 +10,7 @@ warren \- a colony of Claude Code, OMP, and Antigravity agents from one terminal
 .RI [ COLOR ]
 .RB [ new | resume | continue ]
 .RI [ SESSION ]
-.RB [ \-\-kind=claude | omp | agy ]
+.RB [ \-\-kind=claude | omp | agy | codex ]
 .RB [ \-\-sys=\c
 .IR PROMPT ]
 .RB [ \-\-extra=\c
@@ -65,7 +65,7 @@ warren \- a colony of Claude Code, OMP, and Antigravity agents from one terminal
 .RI [ NAME ]
 .br
 .B warren sessions
-.RB [ claude | omp | agy ]
+.RB [ claude | omp | agy | codex ]
 .br
 .B warren help
 .SH DESCRIPTION
@@ -110,7 +110,8 @@ id, or for OMP a session file), or
 .B \-\-kind
 picks the harness,
 .B \-\-sys
-its system prompt (Claude Code and OMP),
+its system prompt (Claude Code and OMP; for Codex, added to its own as
+.BR developer_instructions ),
 .B \-\-extra
 extra arguments for its command line, and
 .B \-\-title
@@ -232,7 +233,7 @@ detaches.
 Bring back agents this machine lost when it stopped, asleep.
 The dashboard does this by itself on launch.
 .TP
-.BR "warren sessions " [ claude | omp | agy ]
+.BR "warren sessions " [ claude | omp | agy | codex ]
 List resumable sessions, tab-separated: id, time, directory, title.
 .SH THE DASHBOARD
 The dashboard is modal.
@@ -411,7 +412,10 @@ Claude Code takes it as a channel
 approved at each start); OMP takes it through an extension built into
 warren, whose tools are named
 .BR matrix_reply ,
-and so on.
+and so on; Antigravity and Codex take it through
+.BR "warren __mcp" ,
+a bridge that hands what the channel pushes to the agent's daemon, which
+pastes it into an idle prompt or gives it to the agent's hooks mid-turn.
 .PP
 An agent has no account until it calls
 .B claim_name

@@ -107,7 +107,7 @@ pub fn cmd_new(args: &[String]) -> Result<()> {
     let Some(raw) = pos.first() else {
         bail!(
             "usage: warren new NAME [DIR] [COLOR 0-255] [new|resume|continue|fork] [session-id] \
-             [--kind=claude|omp|agy] [--title=SESSION-NAME] [--sys=SYSTEM-PROMPT] \
+             [--kind=claude|omp|agy|codex] [--title=SESSION-NAME] [--sys=SYSTEM-PROMPT] \
              [--extra=EXTRA-AGENT-ARGS] [--matrix|--no-matrix]"
         );
     };
@@ -188,7 +188,7 @@ pub struct NewAgent<'a> {
     pub base: &'a str,
     pub dir: &'a str,
     pub color: u8,
-    /// Which harness: claude or omp.
+    /// Which harness: claude, omp, agy or codex.
     pub kind: Kind,
     pub mode: &'a str,
     pub sid: Option<&'a str>,

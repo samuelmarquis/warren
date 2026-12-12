@@ -7,7 +7,7 @@
 //! daemon, the dashboard or the protocol distinguishes them, and (by request)
 //! neither does the sidebar.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::sessions::Session;
 
@@ -17,6 +17,7 @@ pub enum Kind {
     Claude,
     Omp,
     Agy,
+    Codex,
 }
 
 impl Kind {
@@ -25,6 +26,7 @@ impl Kind {
             "claude" => Some(Kind::Claude),
             "omp" => Some(Kind::Omp),
             "agy" | "antigravity" => Some(Kind::Agy),
+            "codex" => Some(Kind::Codex),
             _ => None,
         }
     }
@@ -35,15 +37,35 @@ impl Kind {
             Kind::Claude => "claude",
             Kind::Omp => "omp",
             Kind::Agy => "agy",
+            Kind::Codex => "codex",
         }
     }
 
     /// The base command for one run: the program plus its mode flags.
     /// Claude and OMP spell `--continue` and `--resume` alike; Antigravity
-    /// spells resume by id as `--conversation`.
+    /// spells resume by id as `--conversation`; Codex has `resume` and `fork`
+    /// subcommands, and `resume --last` for the newest conversation here.
+    ///
+    /// Codex always runs `--no-daemon`. By default its TUI is only a client
+    /// of a shared background server that owns the conversation and keeps a
+    /// turn running after the TUI is gone, so stopping the agent would not
+    /// stop it, and every Codex agent on the machine would share one process
+    /// (and one set of MCP servers, the chat among them). In-process, the
+    /// agent is the process warren started and nothing else.
     pub fn base_command(self, mode: &str, sid: Option<&str>) -> String {
         let bin = self.as_str();
         match (self, mode) {
+            (Kind::Codex, _) => {
+                let sub = match (mode, sid) {
+                    ("resume", Some(sid)) => format!(" resume {sid}"),
+                    ("resume", None) => " resume".to_string(),
+                    ("fork", Some(sid)) => format!(" fork {sid}"),
+                    ("fork", None) => " fork".to_string(),
+                    ("continue", _) => " resume --last".to_string(),
+                    _ => String::new(),
+                };
+                format!("{bin} --no-daemon{sub}")
+            }
             (Kind::Agy, "resume") => match sid {
                 Some(sid) => format!("{bin} --conversation {sid}"),
                 None => format!("{bin} -i /resume"),
@@ -68,39 +90,48 @@ impl Kind {
 
     /// Can this harness open a conversation *twice* from the command line —
     /// take its history and carry on separately? Claude Code has
-    /// `--fork-session`; OMP and Antigravity have no CLI fork flag, and
-    /// resuming twice means two processes appending to one transcript, so
-    /// warren does not offer what it cannot deliver.
+    /// `--fork-session` and Codex has `codex fork`; OMP and Antigravity have
+    /// no CLI fork flag, and resuming twice means two processes appending to
+    /// one transcript, so warren does not offer what it cannot deliver.
     pub fn can_fork(self) -> bool {
-        matches!(self, Kind::Claude)
+        matches!(self, Kind::Claude | Kind::Codex)
     }
 
     /// Can this harness take `/rename` at an idle prompt once a conversation
-    /// is running? Claude Code and Antigravity both do; OMP has no `/rename`.
+    /// is running? Claude Code, Antigravity and Codex do; OMP has no
+    /// `/rename`.
     pub fn can_retitle(self) -> bool {
-        matches!(self, Kind::Claude | Kind::Agy)
+        matches!(self, Kind::Claude | Kind::Agy | Kind::Codex)
+    }
+
+    /// Does a conversation exist to `/rename` only once a session id has been
+    /// reported? Antigravity and Codex make theirs on the first prompt.
+    pub fn retitle_needs_session(self) -> bool {
+        matches!(self, Kind::Agy | Kind::Codex)
     }
 
     /// The flag that starts a session already carrying the name it was given
     /// — what `/rename` does once you are inside. Without it Claude Code
     /// titles the session itself a turn or two in, and that title is what
     /// its terminal reports, what the sidebar mirrors and what the resume
-    /// picker lists. OMP and Antigravity have no launch-time title flag;
-    /// warren pins the row's name there instead (and `/rename`s Antigravity
-    /// on explicit renames once it is idle).
+    /// picker lists. OMP, Antigravity and Codex have no launch-time title
+    /// flag; warren pins the row's name there instead (and `/rename`s
+    /// Antigravity and Codex on explicit renames once they are idle).
     pub fn name_flag(self, title: &str) -> Option<String> {
         match self {
             Kind::Claude => Some(format!("-n '{}'", title.replace('\'', r"'\''"))),
-            Kind::Omp | Kind::Agy => None,
+            Kind::Omp | Kind::Agy | Kind::Codex => None,
         }
     }
 
     /// Does this harness take a per-agent system prompt on the command line?
-    /// Claude Code and OMP spell it `--system-prompt`; Antigravity has none
-    /// (`--agent` switches away from the built-in coding agent to a custom
-    /// specialist profile with a restricted toolset).
+    /// Claude Code and OMP spell it `--system-prompt`; Codex takes it as
+    /// `developer_instructions`, which it adds to its own prompt rather than
+    /// replacing it; Antigravity has none (`--agent` switches away from the
+    /// built-in coding agent to a custom specialist profile with a restricted
+    /// toolset).
     pub fn has_sys(self) -> bool {
-        matches!(self, Kind::Claude | Kind::Omp)
+        matches!(self, Kind::Claude | Kind::Omp | Kind::Codex)
     }
 
     /// The flag giving one run its per-agent system prompt, for harnesses
@@ -111,6 +142,10 @@ impl Kind {
                 let escaped = sys.replace('\'', r"'\''");
                 Some(format!("--system-prompt '{escaped}'"))
             }
+            Kind::Codex => Some(crate::hooks::codex_config(
+                "developer_instructions",
+                &serde_json::Value::from(sys),
+            )),
             Kind::Agy => None,
         }
     }
@@ -120,8 +155,11 @@ impl Kind {
     /// Claude Code gets a generated settings file whose hooks push exact
     /// states (and the session id). Antigravity gets a session-only
     /// `--settings` file whose `title` command receives live state,
-    /// `conversation_id`, and `conversation_title` on stdin. OMP has no
-    /// equivalent, so its agents fall back to the output-activity heuristic.
+    /// `conversation_id`, and `conversation_title` on stdin. Codex gets its
+    /// hooks as `-c` overrides, pre-trusted by hash so it runs them without
+    /// asking, and its terminal title cut down to the conversation's name.
+    /// OMP has no equivalent, so its agents fall back to the output-activity
+    /// heuristic.
     pub fn hooks_flag(self, extra: Option<&str>) -> Result<Option<String>> {
         match self {
             Kind::Claude => {
@@ -136,6 +174,10 @@ impl Kind {
                 let path = crate::hooks::ensure_agy_settings_json(autonomous)?;
                 Ok(Some(format!("--settings '{}'", path.display())))
             }
+            Kind::Codex => {
+                let exe = std::env::current_exe().context("resolving warren binary path")?;
+                Ok(Some(crate::hooks::codex_flags(&exe)))
+            }
             Kind::Omp => Ok(None),
         }
     }
@@ -146,14 +188,15 @@ impl Kind {
             Kind::Claude => crate::sessions::scan_claude(&crate::paths::claude_projects()),
             Kind::Omp => crate::sessions::scan_omp(&crate::paths::omp_sessions()),
             Kind::Agy => crate::sessions::scan_agy(&crate::paths::agy_home()),
+            Kind::Codex => crate::sessions::scan_codex(&crate::paths::codex_home()),
         }
     }
 
     /// The session a *running* agent is in, given the name of the tty its
     /// harness is talking to — what sleep mode needs to resume it later.
     ///
-    /// Claude Code and Antigravity report their session ids through warren's
-    /// hooks, so there is nothing to look up here. OMP writes
+    /// Claude Code, Antigravity and Codex report their session ids through
+    /// warren's hooks, so there is nothing to look up here. OMP writes
     /// `<cwd>\n<session file>\n…` to `~/.omp/agent/terminal-sessions/<tty>`
     /// at startup, and the daemon owns the pty, so the row keyed by its own
     /// slave tty is the agent's own.
@@ -164,7 +207,7 @@ impl Kind {
         started: std::time::SystemTime,
     ) -> Option<String> {
         match self {
-            Kind::Claude | Kind::Agy => None,
+            Kind::Claude | Kind::Agy | Kind::Codex => None,
             Kind::Omp => {
                 let path = crate::paths::omp_terminal_sessions().join(tty);
                 let meta = std::fs::metadata(&path).ok()?;
@@ -199,7 +242,8 @@ mod tests {
         assert_eq!(Kind::parse(" OMP "), Some(Kind::Omp));
         assert_eq!(Kind::parse("agy"), Some(Kind::Agy));
         assert_eq!(Kind::parse("Antigravity"), Some(Kind::Agy));
-        assert_eq!(Kind::parse("codex"), None);
+        assert_eq!(Kind::parse("Codex"), Some(Kind::Codex));
+        assert_eq!(Kind::parse("gemini"), None);
         assert_eq!(Kind::default(), Kind::Claude);
     }
 
@@ -221,6 +265,20 @@ mod tests {
         // No id falls through to the harness's own picker.
         assert_eq!(Kind::Claude.base_command("resume", None), "claude --resume");
         assert_eq!(Kind::Agy.base_command("resume", None), "agy -i /resume");
+        // Codex: subcommands, and never the shared background server.
+        assert_eq!(Kind::Codex.base_command("new", None), "codex --no-daemon");
+        assert_eq!(
+            Kind::Codex.base_command("resume", Some("abc")),
+            "codex --no-daemon resume abc"
+        );
+        assert_eq!(
+            Kind::Codex.base_command("resume", None),
+            "codex --no-daemon resume"
+        );
+        assert_eq!(
+            Kind::Codex.base_command("continue", None),
+            "codex --no-daemon resume --last"
+        );
     }
 
     #[test]
@@ -230,15 +288,27 @@ mod tests {
             "claude --resume abc --fork-session"
         );
         assert!(Kind::Claude.can_fork());
+        assert_eq!(
+            Kind::Codex.base_command("fork", Some("abc")),
+            "codex --no-daemon fork abc"
+        );
+        assert!(Kind::Codex.can_fork());
         // OMP and Antigravity have no CLI fork flag, so nothing may offer one.
         assert!(!Kind::Omp.can_fork());
         assert!(!Kind::Agy.can_fork());
     }
 
     #[test]
-    fn only_claude_and_omp_take_a_cli_system_prompt() {
+    fn every_harness_but_agy_takes_a_cli_system_prompt() {
         assert!(Kind::Claude.has_sys());
         assert!(Kind::Omp.has_sys());
+        assert!(Kind::Codex.has_sys());
+        // Codex reads it as TOML: quoted as a string, so a prompt that
+        // happens to look like a number or a table is still a prompt.
+        assert_eq!(
+            Kind::Codex.sys_flag("it's 42").as_deref(),
+            Some(r#"-c 'developer_instructions="it'\''s 42"'"#)
+        );
         assert!(!Kind::Agy.has_sys());
         assert_eq!(
             Kind::Claude.sys_flag("be brief").as_deref(),

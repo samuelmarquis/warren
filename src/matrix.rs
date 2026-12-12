@@ -241,8 +241,9 @@ pub fn agent_dir(name: &str) -> PathBuf {
 pub fn launch_flags(kind: Kind, name: &str, cwd: &str) -> Result<String> {
     let cfg =
         config()?.context("chat is on for this agent, but ~/.warren/matrix.json is missing")?;
-    // Both harnesses get them in the MCP file: Claude Code as channels, OMP
-    // through warren's extension, which relays what they push.
+    // Every harness gets them in the MCP file: Claude Code as channels, OMP
+    // through warren's extension, which relays what they push, Antigravity
+    // and Codex through `warren __mcp`, which reads it.
     let sidecars: Vec<(&str, &Talkback)> = cfg
         .all_sidecars()
         .into_iter()
@@ -261,11 +262,46 @@ pub fn launch_flags(kind: Kind, name: &str, cwd: &str) -> Result<String> {
         ),
         Kind::Omp => format!("-e {}", quote(&omp_extension()?)),
         Kind::Agy => {
-            set_agy_enabled(name, true)?;
+            set_bridged(name, true)?;
             ensure_agy_plugin(&cfg)?;
             String::new()
         }
+        Kind::Codex => {
+            set_bridged(name, true)?;
+            codex_mcp_flags(&sidecars)?
+        }
     })
+}
+
+/// A Codex agent's chat, as `-c` overrides: the same `warren __mcp` bridge
+/// Antigravity's plugin runs, one per server, given per run since Codex
+/// takes MCP servers on the command line.
+///
+/// Codex hands an MCP server only a short list of its own environment, so
+/// the variables the bridge finds its agent and daemon by are named for it.
+/// And Codex starts every server with the session, not lazily: once it has
+/// a server's tools cached it can put off starting it until one of them is
+/// called, and a chat that has not started hears nothing. (Not by marking
+/// them `required`: Codex will not start at all without a required server,
+/// and an agent without its chat beats no agent.)
+fn codex_mcp_flags(sidecars: &[(&str, &Talkback)]) -> Result<String> {
+    let exe = std::env::current_exe().context("resolving warren binary path")?;
+    let servers = std::iter::once(SERVER).chain(sidecars.iter().map(|(n, _)| *n));
+    let eager = std::iter::once("--disable mcp_lazy_stdio_startup".to_string());
+    Ok(eager
+        .chain(servers.map(|server| {
+            crate::hooks::codex_config(
+                &format!("mcp_servers.{server}"),
+                &json!({
+                    "command": exe.display().to_string(),
+                    "args": ["__mcp", server],
+                    "env_vars": ["WARREN_AGENT", "WARREN_SOCK", "WARREN_HOME"],
+                    "startup_timeout_sec": 30,
+                }),
+            )
+        }))
+        .collect::<Vec<_>>()
+        .join(" "))
 }
 
 /// Talkback's name in the MCP config, and on the channels flag.
@@ -611,13 +647,16 @@ fn encode(s: &str) -> String {
 // paste, while mid-turn pushes are drained between steps by `PostInvocation`
 // and `Stop` hooks.
 
-fn agy_marker(name: &str) -> PathBuf {
+/// Named for the first harness to use it; Codex uses it too. Running agents'
+/// hooks look for it by this name, so it keeps it.
+fn bridge_marker(name: &str) -> PathBuf {
     agent_dir(name).join("agy.on")
 }
 
-/// Turn Antigravity's chat bridge on or off for one agent.
-pub fn set_agy_enabled(name: &str, on: bool) -> Result<()> {
-    let marker = agy_marker(name);
+/// Turn the `warren __mcp` chat bridge (Antigravity's and Codex's) on or off
+/// for one agent.
+pub fn set_bridged(name: &str, on: bool) -> Result<()> {
+    let marker = bridge_marker(name);
     if on {
         if let Some(parent) = marker.parent() {
             std::fs::create_dir_all(parent)?;
@@ -630,8 +669,8 @@ pub fn set_agy_enabled(name: &str, on: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn is_agy_enabled(name: &str) -> bool {
-    agy_marker(name).is_file()
+pub fn is_bridged(name: &str) -> bool {
+    bridge_marker(name).is_file()
 }
 
 /// Write or refresh `~/.gemini/config/plugins/warren-matrix/` so `agy`
@@ -699,12 +738,12 @@ pub(crate) fn write_if_changed(path: &Path, body: &[u8]) -> Result<()> {
 
 /// Channel instructions captured during MCP `initialize`, each server's
 /// returned once per conversation (injected `systemMessage` steps persist in
-/// Antigravity's trajectory). A server that answers `initialize` after the
+/// Antigravity's trajectory, and added context in Codex's). A server that answers `initialize` after the
 /// first hook has its note go in at the next one, rather than never; the
 /// marker file lists the servers whose notes this conversation has. With no
 /// conversation id, they are kept under one shared marker rather than
 /// repeated on every turn.
-pub fn take_agy_instructions(agent: &str, session: Option<&str>) -> Option<String> {
+pub fn take_instructions(agent: &str, session: Option<&str>) -> Option<String> {
     take_instructions_in(&agent_dir(agent), session)
 }
 
@@ -781,7 +820,7 @@ struct McpSpec {
 }
 
 fn read_mcp_spec(agent: &str, server: &str) -> Option<McpSpec> {
-    if !is_agy_enabled(agent) {
+    if !is_bridged(agent) {
         return None;
     }
     let body = std::fs::read(agent_dir(agent).join("mcp.json")).ok()?;
@@ -1472,6 +1511,29 @@ mod tests {
         assert!(!talkback_covers(&tb, "/w/pancake"));
         let everyone: Talkback = serde_json::from_str(r#"{"channel":"/t.py"}"#).unwrap();
         assert!(talkback_covers(&everyone, "/anywhere"));
+    }
+
+    #[test]
+    fn codex_gets_each_chat_server_as_a_bridge_started_with_the_session() {
+        let tb: Talkback = serde_json::from_str(r#"{"channel":"/t.py"}"#).unwrap();
+        let flags = codex_mcp_flags(&[("talkback", &tb)]).unwrap();
+        let exe = std::env::current_exe().unwrap().display().to_string();
+        assert!(
+            flags.starts_with("--disable mcp_lazy_stdio_startup -c 'mcp_servers.warren-matrix={")
+        );
+        for server in ["warren-matrix", "talkback"] {
+            assert!(
+                flags.contains(&format!(
+                    r#"mcp_servers.{server}={{args=["__mcp","{server}"],command="{exe}","#
+                )),
+                "{flags}"
+            );
+        }
+        // The bridge finds its agent and daemon by these, and Codex passes
+        // an MCP server only what it is told to.
+        assert!(flags.contains(r#"env_vars=["WARREN_AGENT","WARREN_SOCK","WARREN_HOME"]"#));
+        // Not `required`: Codex would refuse to start without it.
+        assert!(!flags.contains("required"));
     }
 
     #[test]

@@ -100,7 +100,8 @@ pub fn name(pid: i32) -> String {
 
 /// Whether a session's transcript says its last turn is over: for Claude, an
 /// end-of-turn record (`stop_hook_summary` or `turn_duration`) after the last
-/// message; for Antigravity, a completed `PLANNER_RESPONSE` with no tool calls.
+/// message; for Antigravity, a completed `PLANNER_RESPONSE` with no tool calls;
+/// for Codex, the last turn's `task_complete` (or `turn_aborted`).
 /// A turn stopped on a permission prompt or a question has a tool call with
 /// nothing after it, and is not over. No transcript, or one that can't be
 /// read, is not evidence either way, so it says no.
@@ -112,6 +113,7 @@ pub fn turn_ended(kind: crate::kind::Kind, session: &str) -> bool {
                 .join(session)
                 .join(".system_generated/logs/transcript.jsonl"),
         ),
+        crate::kind::Kind::Codex => codex_rollout(session).is_some_and(|p| codex_turn_ended(&p)),
         crate::kind::Kind::Omp => false,
     }
 }
@@ -180,6 +182,79 @@ fn agy_turn_ended(path: &Path) -> bool {
     false
 }
 
+/// Codex writes every turn's start and end to the rollout, whatever else it
+/// leaves out: the last of them says whether a turn is still going.
+fn codex_turn_ended(path: &Path) -> bool {
+    let Some(lines) = read_tail_lines(path) else {
+        return false;
+    };
+    for line in lines.into_iter().rev() {
+        if !line.contains("\"event_msg\"") {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        match rec.pointer("/payload/type").and_then(|v| v.as_str()) {
+            Some("task_complete" | "turn_complete" | "turn_aborted") => return true,
+            Some("task_started" | "turn_started") => return false,
+            _ => continue,
+        }
+    }
+    false
+}
+
+/// A Codex conversation's rollout, filed under the day it began (so any day,
+/// for one resumed since): `rollout-<time>-<id>.jsonl`, or
+/// `…-<id>_<rollout>.jsonl` once it has been rewound, the newest of them
+/// being the one in use.
+pub(crate) fn codex_rollout(session: &str) -> Option<PathBuf> {
+    if session.is_empty() || session.contains('/') {
+        return None;
+    }
+    let whole = format!("-{session}.jsonl");
+    let rewound = format!("-{session}_");
+    let dirs = |p: &Path| -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(p)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v
+    };
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for year in dirs(&crate::paths::codex_sessions()) {
+        for month in dirs(&year) {
+            for day in dirs(&month) {
+                let Ok(rd) = std::fs::read_dir(&day) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    let ours = name.ends_with(&whole)
+                        || (name.contains(&rewound) && name.ends_with(".jsonl"));
+                    if !ours {
+                        continue;
+                    }
+                    let mtime = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                        best = Some((mtime, entry.path()));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 fn claude_projects() -> PathBuf {
     crate::paths::claude_projects()
 }
@@ -202,6 +277,7 @@ pub(crate) fn has_transcript(kind: crate::kind::Kind, session: &str) -> bool {
                 .is_file()
                 || crate::paths::agy_brain().join(session).is_dir()
         }
+        crate::kind::Kind::Codex => codex_rollout(session).is_some(),
         crate::kind::Kind::Omp => Path::new(session).is_file(),
     }
 }
@@ -521,6 +597,59 @@ mod tests {
         )
         .unwrap();
         assert!(agy_turn_ended(&file));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_codex_rollout_is_found_by_id_and_read_for_its_last_turn() {
+        let tmp = std::env::temp_dir().join(format!("warren-codex-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let day = tmp.join("sessions/2026/12/12");
+        let older = tmp.join("sessions/2026/11/30");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::create_dir_all(&older).unwrap();
+        // SAFETY: the only test that reads Codex's home from the environment.
+        unsafe { std::env::set_var("WARREN_CODEX_HOME", &tmp) };
+
+        let id = "01a26bf6-e292-7900-b4c9-5727816481e7";
+        let file = older.join(format!("rollout-2026-11-30T09-00-00-{id}.jsonl"));
+        std::fs::write(
+            day.join("rollout-2026-12-12T15-00-00-01ffffff-0000-0000-0000-000000000000.jsonl"),
+            "",
+        )
+        .unwrap();
+        assert_eq!(codex_rollout(id), None);
+        let started = concat!(
+            r#"{"type":"session_meta","payload":{"id":"x"}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant"}}"#,
+            "\n",
+        );
+        std::fs::write(&file, started).unwrap();
+        // Resumed since: still filed under the day it began.
+        assert_eq!(codex_rollout(id).as_deref(), Some(file.as_path()));
+        // Started and not finished: a tool call, or an approval prompt.
+        assert!(!turn_ended(crate::kind::Kind::Codex, id));
+        assert!(has_transcript(crate::kind::Kind::Codex, id));
+
+        let done = format!(
+            "{started}{}\n{}\n",
+            r#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"token_count"}}"#,
+        );
+        std::fs::write(&file, &done).unwrap();
+        assert!(turn_ended(crate::kind::Kind::Codex, id));
+        // Interrupted counts as over too.
+        let aborted = started.to_string()
+            + r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#
+            + "\n";
+        std::fs::write(&file, aborted).unwrap();
+        assert!(turn_ended(crate::kind::Kind::Codex, id));
+        assert!(!has_transcript(crate::kind::Kind::Codex, "01a26bf6-0000"));
+
+        unsafe { std::env::remove_var("WARREN_CODEX_HOME") };
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

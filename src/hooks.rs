@@ -8,11 +8,15 @@
 //! and `Session` frames. The sidebar updates instantly — no meta files, no
 //! polling.
 //!
+//! Codex gets the same hooks as `-c` overrides (`codex_flags()`), each
+//! pre-trusted by its hash so Codex runs them without a review dialog.
+//!
 //! For Antigravity agents with Matrix chat on, the `warren-matrix` plugin's
 //! `SessionStart`, `PreInvocation`, `PostInvocation`, and `Stop` hooks also
 //! run `warren hook agy-*`, atomically draining any `<channel …>` messages the
 //! daemon buffered mid-turn so pushed messages land between steps just as they
-//! do in Claude Code and OMP.
+//! do in Claude Code and OMP. Codex agents' `PostToolUse` and `Stop` hooks
+//! (`warren hook codex-*`) do the same for them.
 
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -99,6 +103,119 @@ fn agy_settings_value(exe: &std::path::Path, autonomous: bool) -> Value {
     cfg
 }
 
+/// A Codex `-c` override, as one shell word: `-c 'key=<TOML value>'`.
+/// Codex parses the value as TOML (falling back to a bare string), so it is
+/// always given as TOML, never left to the fallback.
+pub(crate) fn codex_config(key: &str, value: &Value) -> String {
+    let arg = format!("{key}={}", toml_inline(value));
+    format!("-c '{}'", arg.replace('\'', r"'\''"))
+}
+
+/// A JSON value as an inline TOML value. JSON's string escapes are all
+/// valid in a TOML basic string, so strings go through serde_json as-is.
+fn toml_inline(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let fields: Vec<String> = map
+                .iter()
+                .map(|(k, v)| {
+                    let bare = !k.is_empty()
+                        && k.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                    let key = if bare {
+                        k.clone()
+                    } else {
+                        Value::from(k.as_str()).to_string()
+                    };
+                    format!("{key}={}", toml_inline(v))
+                })
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(toml_inline).collect();
+            format!("[{}]", items.join(","))
+        }
+        // TOML has no null; nothing warren writes holds one.
+        Value::Null => "\"\"".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Codex's hook events, the name its trust keys use for each, the
+/// `warren hook` mode each runs, and its timeout in seconds (Codex holds
+/// `SessionEnd` and `Interrupt` to at most 3).
+const CODEX_HOOKS: [(&str, &str, &str, u64); 8] = [
+    ("SessionStart", "session_start", "codex-session", 5),
+    ("UserPromptSubmit", "user_prompt_submit", "codex-prompt", 5),
+    ("PreToolUse", "pre_tool_use", "working", 5),
+    ("PostToolUse", "post_tool_use", "codex-post", 5),
+    // Runs as the approval prompt goes up; whatever happens next (the tool
+    // running, the turn ending) moves the state on again.
+    ("PermissionRequest", "permission_request", "attention", 5),
+    ("Stop", "stop", "codex-stop", 5),
+    ("Interrupt", "interrupt", "waiting", 2),
+    ("SessionEnd", "session_end", "gone", 2),
+];
+
+/// Where Codex says `-c` hooks come from, in their trust keys.
+const CODEX_FLAGS_SOURCE: &str = "/<session-flags>/config.toml";
+
+/// Everything a Codex agent is started with on warren's account, as `-c`
+/// overrides:
+///
+/// - the lifecycle hooks, and `hooks.state` trusting each of them. Codex
+///   runs a hook from config only once its hash is recorded as trusted, and
+///   otherwise stops at startup with a review dialog nobody is there to
+///   answer. Trusting them by hash for this run alone leaves every other
+///   hook (a repo's own `.codex/hooks.json`, say) to Codex's usual review,
+///   which `--dangerously-bypass-hook-trust` would not.
+/// - a terminal title of just the conversation's name. Codex's default puts
+///   a spinner and the project in it, and swaps in "Action Required" while
+///   blocked, and the title is what names the agent's row.
+/// - no paste-burst detection: warren types into the prompt itself
+///   (`/rename`, chat), and a fast run of keys followed by Enter is how Codex
+///   tells a paste from typing, turning that Enter into a newline.
+pub fn codex_flags(exe: &std::path::Path) -> String {
+    let bin = shell_exe(exe);
+    let mut hooks = serde_json::Map::new();
+    let mut state = serde_json::Map::new();
+    for (event, key, mode, timeout) in CODEX_HOOKS {
+        let command = format!("{bin} hook {mode}");
+        hooks.insert(
+            event.to_string(),
+            json!([{ "hooks": [{ "type": "command", "command": command, "timeout": timeout }] }]),
+        );
+        state.insert(
+            format!("{CODEX_FLAGS_SOURCE}:{key}:0:0"),
+            json!({ "trusted_hash": codex_hook_hash(key, &command, timeout) }),
+        );
+    }
+    hooks.insert("state".to_string(), Value::Object(state));
+    [
+        codex_config("hooks", &Value::Object(hooks)),
+        codex_config("tui.terminal_title", &json!(["thread-name"])),
+        codex_config("disable_paste_burst", &json!(true)),
+    ]
+    .join(" ")
+}
+
+/// The hash Codex trusts a hook by: SHA-256 over the compact, key-sorted
+/// JSON of the event's name and the hook as Codex normalizes it (timeout
+/// filled in, `async` spelled out, empty fields dropped). Codex's
+/// `hook_hash` and `version_for_toml`.
+fn codex_hook_hash(event_key: &str, command: &str, timeout: u64) -> String {
+    use sha2::{Digest, Sha256};
+    // serde_json's maps are ordered by key, which is the sort Codex does.
+    let identity = json!({
+        "event_name": event_key,
+        "hooks": [{ "async": false, "command": command, "timeout": timeout, "type": "command" }],
+    });
+    let digest = Sha256::digest(identity.to_string().as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256:{hex}")
+}
+
 /// `warren hook <mode>` — runs inside the agent on Claude or Antigravity hooks.
 ///
 /// MUST exit 0 no matter what: a missing socket, a wedged daemon, a silent
@@ -112,6 +229,9 @@ pub fn cmd_hook(args: &[String]) -> Result<()> {
         "agy" => return cmd_hook_agy_title(),
         "agy-session" | "agy-pre" | "agy-post" | "agy-stop" => {
             return cmd_hook_agy_lifecycle(mode);
+        }
+        "codex-session" | "codex-prompt" | "codex-post" | "codex-stop" => {
+            return cmd_hook_codex(mode);
         }
         _ => {}
     }
@@ -172,7 +292,7 @@ fn cmd_hook_agy_lifecycle(mode: &str) -> Result<()> {
     let session = payload.as_ref().and_then(session_of);
     let sock = std::env::var("WARREN_SOCK").ok().filter(|s| !s.is_empty());
     let agent = std::env::var("WARREN_AGENT").ok().filter(|s| !s.is_empty());
-    let chat_on = agent.as_deref().is_some_and(crate::matrix::is_agy_enabled);
+    let chat_on = agent.as_deref().is_some_and(crate::matrix::is_bridged);
 
     // Not at SessionStart: whether Antigravity honours steps injected there
     // is not something warren can see, and a new session sits idle at its
@@ -211,8 +331,7 @@ fn cmd_hook_agy_lifecycle(mode: &str) -> Result<()> {
             let mut steps: Vec<Value> = Vec::new();
             if chat_on && matches!(mode, "agy-session" | "agy-pre") {
                 if let Some(agent) = agent.as_deref() {
-                    if let Some(note) =
-                        crate::matrix::take_agy_instructions(agent, session.as_deref())
+                    if let Some(note) = crate::matrix::take_instructions(agent, session.as_deref())
                     {
                         steps.push(json!({
                             "systemMessage": { "systemMessage": note }
@@ -248,6 +367,85 @@ fn cmd_hook_agy_lifecycle(mode: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `warren hook codex-{session,prompt,post,stop}`: the Codex hooks that do
+/// more than report a state. With chat on, they hand Codex what the daemon
+/// queued while it was busy: as added context after a tool call or with a
+/// prompt, and at `Stop` as the reason to keep going (Codex's hooks speak
+/// Claude Code's contract). The chat's instructions go in once per
+/// conversation, with the first of them to run once they exist.
+///
+/// Prints nothing when there is nothing to add, and always exits 0.
+fn cmd_hook_codex(mode: &str) -> Result<()> {
+    let payload = read_payload();
+    let session = payload.as_ref().and_then(session_of);
+    let sock = std::env::var("WARREN_SOCK").ok().filter(|s| !s.is_empty());
+    let agent = std::env::var("WARREN_AGENT").ok().filter(|s| !s.is_empty());
+    let chat_on = agent.as_deref().is_some_and(crate::matrix::is_bridged);
+
+    // Not at SessionStart: it runs as the first prompt goes in, which
+    // carries the chat along with it anyway.
+    let (lent, drained) = match (&sock, chat_on) {
+        (Some(s), true) if mode != "codex-session" => take_channel(s).unwrap_or_default(),
+        _ => (0, Vec::new()),
+    };
+    let note = match (chat_on, mode, agent.as_deref()) {
+        (true, "codex-session" | "codex-prompt", Some(agent)) => {
+            crate::matrix::take_instructions(agent, session.as_deref())
+        }
+        _ => None,
+    };
+
+    let state = match mode {
+        "codex-session" => HookState::Waiting,
+        "codex-stop" if drained.is_empty() => HookState::Waiting,
+        _ => HookState::Working,
+    };
+    if let Some(s) = &sock {
+        let _ = try_send(s, Some(state), session);
+    }
+
+    let out = codex_hook_output(mode, note, &drained);
+    // Only once it is out: a hook that dies before here leaves the batch
+    // unconfirmed, and the daemon queues it again.
+    let mut stdout = std::io::stdout().lock();
+    let written = match out {
+        Some(out) => writeln!(stdout, "{out}")
+            .and_then(|_| stdout.flush())
+            .is_ok(),
+        None => true,
+    };
+    if written
+        && lent != 0
+        && let Some(s) = &sock
+    {
+        let _ = ack_channel(s, lent);
+    }
+    Ok(())
+}
+
+/// What a Codex hook prints: chat to carry on with at `Stop`, otherwise
+/// instructions and chat as added context, or nothing at all.
+fn codex_hook_output(mode: &str, note: Option<String>, drained: &[String]) -> Option<Value> {
+    if mode == "codex-stop" {
+        return (!drained.is_empty())
+            .then(|| json!({ "decision": "block", "reason": drained.join("\n\n") }));
+    }
+    let event = match mode {
+        "codex-session" => "SessionStart",
+        "codex-prompt" => "UserPromptSubmit",
+        _ => "PostToolUse",
+    };
+    let context: Vec<String> = note.into_iter().chain(drained.iter().cloned()).collect();
+    (!context.is_empty()).then(|| {
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": event,
+                "additionalContext": context.join("\n\n"),
+            }
+        })
+    })
 }
 
 /// Map Antigravity's `agent_state` telemetry strings onto warren's `HookState`.
@@ -446,6 +644,69 @@ mod tests {
         // No type at all: an older Claude, or another harness. A block
         // nobody notices is the thing the flag exists to prevent.
         assert!(blocks(None));
+    }
+
+    #[test]
+    fn codex_hooks_are_trusted_by_the_hash_codex_computes() {
+        // The formula was checked against Codex 0.177.3: hooks given hashes
+        // made this way start without asking; one character off, and Codex
+        // stops at "Hooks need review".
+        assert_eq!(
+            codex_hook_hash("stop", "/bin/warren hook codex-stop", 5),
+            "sha256:7209795dcadfce03e7866e6912eeba34689aa3bedf77c6dc1fda8290281b49c3"
+        );
+        let flags = codex_flags(std::path::Path::new("/bin/warren"));
+        assert!(flags.starts_with("-c 'hooks={"));
+        assert!(flags.contains(
+            r#"Stop=[{hooks=[{command="/bin/warren hook codex-stop",timeout=5,type="command"}]}]"#
+        ));
+        assert!(
+            flags.contains(r#""/<session-flags>/config.toml:stop:0:0"={trusted_hash="sha256:"#)
+        );
+        assert!(flags.contains(r#"-c 'tui.terminal_title=["thread-name"]'"#));
+        assert!(flags.contains("-c 'disable_paste_burst=true'"));
+    }
+
+    #[test]
+    fn codex_config_values_are_toml_and_one_shell_word() {
+        assert_eq!(
+            codex_config("developer_instructions", &json!("say \"hi\"\nthen 'bye'")),
+            r#"-c 'developer_instructions="say \"hi\"\nthen '\''bye'\''"'"#
+        );
+        assert_eq!(
+            codex_config(
+                "mcp_servers.x",
+                &json!({ "args": ["a", "b"], "required": true })
+            ),
+            r#"-c 'mcp_servers.x={args=["a","b"],required=true}'"#
+        );
+    }
+
+    #[test]
+    fn codex_hooks_hand_over_chat_the_way_each_event_takes_it() {
+        let chat = vec!["<channel>hi</channel>".to_string()];
+        // Stop: keep going, with the chat as the reason.
+        assert_eq!(
+            codex_hook_output("codex-stop", None, &chat),
+            Some(json!({ "decision": "block", "reason": "<channel>hi</channel>" }))
+        );
+        assert_eq!(codex_hook_output("codex-stop", None, &[]), None);
+        // After a tool, or with a prompt: added context.
+        assert_eq!(
+            codex_hook_output("codex-post", None, &chat),
+            Some(json!({ "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": "<channel>hi</channel>",
+            }}))
+        );
+        assert_eq!(
+            codex_hook_output("codex-session", Some("# Matrix chat".into()), &[]),
+            Some(json!({ "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": "# Matrix chat",
+            }}))
+        );
+        assert_eq!(codex_hook_output("codex-prompt", None, &[]), None);
     }
 
     #[test]

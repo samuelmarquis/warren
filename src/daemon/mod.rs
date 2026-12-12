@@ -295,8 +295,8 @@ impl Spawn {
                 cmd.push(' ');
                 cmd.push_str(&flags);
             }
-        } else if self.kind == Kind::Agy && !name.is_empty() {
-            let _ = crate::matrix::set_agy_enabled(name, false);
+        } else if matches!(self.kind, Kind::Agy | Kind::Codex) && !name.is_empty() {
+            let _ = crate::matrix::set_bridged(name, false);
         }
         // Re-passed on every spawn: a resumed session does NOT inherit the
         // --settings of the run that created it, so the lifecycle hooks (and
@@ -1312,8 +1312,8 @@ impl Daemon {
                 retitle,
             } => {
                 if let Some(n) = name {
-                    // Claude Code and Antigravity can be told; OMP has no
-                    // `/rename`, and the pinned row is all it gets.
+                    // Claude Code, Antigravity and Codex can be told; OMP
+                    // has no `/rename`, and the pinned row is all it gets.
                     if retitle && self.spawn.kind.can_retitle() {
                         self.retitle = Some(n.clone());
                     }
@@ -1390,7 +1390,9 @@ impl Daemon {
                     && self.sid.as_deref() != Some(sid.as_str())
                     && matches!(
                         self.spawn.kind,
-                        crate::kind::Kind::Claude | crate::kind::Kind::Agy
+                        crate::kind::Kind::Claude
+                            | crate::kind::Kind::Agy
+                            | crate::kind::Kind::Codex
                     )
                     && unwritten(&sid)
                     && self.sid.as_deref().is_some_and(|cur| !unwritten(cur))
@@ -1924,8 +1926,8 @@ impl Daemon {
             || self.channel_enter_at.is_some()
             || self.pty.is_none()
             || self.power != Power::Awake
-            || self.hook != Some(HookState::Waiting)
-            || (self.spawn.kind == Kind::Agy && self.sid.is_none())
+            || !self.at_idle_prompt()
+            || (self.spawn.kind.retitle_needs_session() && self.sid.is_none())
             || self.typed_since_turn
             || self.last_output.elapsed() < RETITLE_QUIET
         {
@@ -1945,6 +1947,14 @@ impl Daemon {
         self.retitle_enter_at = Some(Instant::now() + RETITLE_ENTER_AFTER);
     }
 
+    /// Is the harness sitting at its prompt? Its hooks say so; before any
+    /// hook has (Codex runs none until the first prompt, even on a resumed
+    /// conversation), a prompt taking bracketed paste is the best sign.
+    fn at_idle_prompt(&self) -> bool {
+        self.hook == Some(HookState::Waiting)
+            || (self.hook.is_none() && self.term.bracketed_paste())
+    }
+
     /// Wake an idle Antigravity prompt with queued `<channel …>` pushes from
     /// Matrix or sidecars. Mid-turn (or when someone has typed a draft in the
     /// prompt), the queue stays untouched so `PostInvocation`, `Stop`, or
@@ -1962,8 +1972,7 @@ impl Daemon {
             }
             return;
         }
-        let idle_prompt = self.hook == Some(HookState::Waiting)
-            || (self.hook.is_none() && self.term.bracketed_paste());
+        let idle_prompt = self.at_idle_prompt();
         if self.channel_queue.is_empty()
             || self.retitle.is_some()
             || self.retitle_enter_at.is_some()

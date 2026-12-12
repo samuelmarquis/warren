@@ -101,6 +101,26 @@ pub fn omp_terminal_sessions() -> PathBuf {
     omp_home().join("agent").join("terminal-sessions")
 }
 
+/// Codex's data directory: `$CODEX_HOME` as Codex itself reads it, else
+/// `~/.codex` (`WARREN_CODEX_HOME` overrides both, for tests).
+pub fn codex_home() -> PathBuf {
+    for var in ["WARREN_CODEX_HOME", "CODEX_HOME"] {
+        if let Ok(dir) = std::env::var(var)
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".codex")
+}
+
+/// `YYYY/MM/DD/rollout-<local time>-<uuid>.jsonl`: one file per Codex
+/// conversation, under the day it began.
+pub fn codex_sessions() -> PathBuf {
+    codex_home().join("sessions")
+}
+
 /// Antigravity CLI's data directory (`WARREN_AGY_HOME` overrides it, for tests).
 pub fn agy_home() -> PathBuf {
     if let Ok(dir) = std::env::var("WARREN_AGY_HOME") {

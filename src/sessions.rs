@@ -31,8 +31,9 @@ pub struct Session {
 
 pub fn cmd_sessions(args: &[String]) -> Result<()> {
     let kind = match args.first() {
-        Some(arg) => crate::kind::Kind::parse(arg)
-            .ok_or_else(|| anyhow::anyhow!("unknown agent kind '{arg}' (claude, omp, or agy)"))?,
+        Some(arg) => crate::kind::Kind::parse(arg).ok_or_else(|| {
+            anyhow::anyhow!("unknown agent kind '{arg}' (claude, omp, agy, or codex)")
+        })?,
         None => crate::kind::Kind::default(),
     };
     let sessions = kind.sessions();
@@ -311,6 +312,154 @@ fn read_session_file(path: &Path) -> Option<(String, String)> {
 /// logs prompt history in `history.jsonl`. Prefer the SQLite summary table so
 /// `/rename`d and AI-generated titles win; fall back to `history.jsonl` if the
 /// database is absent or `sqlite3` is not installed.
+/// Codex files each conversation under the day it began,
+/// `sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl`, opening with a
+/// `session_meta` record of its id, cwd and where it came from. Only the
+/// interactive ones are listed (not `codex exec` runs, nor the threads
+/// Codex's own subagents run in). The title is the conversation's name, from
+/// `session_index.jsonl` (append-only, so the last entry for an id wins),
+/// else its first message.
+pub fn scan_codex(codex_home: &Path) -> Vec<Session> {
+    let mut names: std::collections::HashMap<String, String> = Default::default();
+    if let Ok(f) = std::fs::File::open(codex_home.join("session_index.jsonl")) {
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let (Some(id), Some(name)) = (
+                v.get("id").and_then(Value::as_str),
+                v.get("thread_name").and_then(Value::as_str),
+            ) {
+                names.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
+    let dirs = |p: &Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(p)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut newest: std::collections::HashMap<String, Session> = Default::default();
+    for year in dirs(&codex_home.join("sessions")) {
+        for month in dirs(&year) {
+            for day in dirs(&month) {
+                let Ok(files) = std::fs::read_dir(&day) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    let path = file.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                        continue;
+                    }
+                    let mtime = file
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    let Some((id, cwd, first)) = read_codex_rollout(&path) else {
+                        continue;
+                    };
+                    // A rewound conversation keeps a file per rewind: list
+                    // it once, as its newest.
+                    if newest.get(&id).is_some_and(|s| s.mtime >= mtime) {
+                        continue;
+                    }
+                    let title = tidy(names.get(&id).map(String::as_str).unwrap_or(&first));
+                    newest.insert(
+                        id.clone(),
+                        Session {
+                            id,
+                            mtime,
+                            cwd,
+                            title,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let mut rows: Vec<Session> = newest.into_values().collect();
+    newest_first(&mut rows);
+    rows
+}
+
+/// (id, cwd, first message) of an interactive Codex rollout, else None.
+fn read_codex_rollout(path: &Path) -> Option<(String, String, String)> {
+    let mut reader = BufReader::new(std::fs::File::open(path).ok()?);
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let head: Value = serde_json::from_str(&line).ok()?;
+    if head.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return None;
+    }
+    let meta = head.get("payload")?;
+    let interactive = matches!(
+        meta.get("source").and_then(Value::as_str),
+        Some("cli" | "vscode")
+    );
+    let subagent = meta.get("parent_thread_id").is_some_and(|v| !v.is_null());
+    if !interactive || subagent {
+        return None;
+    }
+    let id = meta.get("id").and_then(Value::as_str)?.to_string();
+    let cwd = meta
+        .get("cwd")
+        .and_then(Value::as_str)
+        .unwrap_or("?")
+        .to_string();
+    // Its first message: an `item_completed` UserMessage in the paginated
+    // history new conversations keep, a `user_message` event in the older
+    // kind. Lines that can be neither are not parsed.
+    let mut first = String::new();
+    let mut raw = Vec::new();
+    for _ in 0..2000 {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let ln = String::from_utf8_lossy(&raw);
+        if !(ln.contains("\"UserMessage\"") || ln.contains("\"user_message\"")) {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<Value>(&ln) else {
+            continue;
+        };
+        let p = rec.get("payload");
+        let text = match p.and_then(|p| p.get("type")).and_then(Value::as_str) {
+            Some("user_message") => p
+                .and_then(|p| p.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            Some("item_completed") => p
+                .and_then(|p| p.get("item"))
+                .filter(|i| i.get("type").and_then(Value::as_str) == Some("UserMessage"))
+                .and_then(|i| i.get("content"))
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|c| c.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }),
+            _ => None,
+        };
+        if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
+            first = text;
+            break;
+        }
+    }
+    Some((id, cwd, first))
+}
+
 pub fn scan_agy(agy_home: &Path) -> Vec<Session> {
     let db = agy_home.join("conversation_summaries.db");
     if db.is_file() {
@@ -837,5 +986,61 @@ mod tests {
         assert_eq!(s[1].id, "u1");
         assert_eq!(s[1].title, "Clean Name");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_sessions_are_named_from_the_index_and_skip_exec_and_subagents() {
+        let root = std::env::temp_dir().join(format!("warren-codex-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let day = root.join("sessions/2026/12/12");
+        std::fs::create_dir_all(&day).unwrap();
+        let meta = |id: &str, source: &str, parent: &str| {
+            format!(
+                r#"{{"timestamp":"2026-12-12T20:34:31.702Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/w/repo","source":"{source}","parent_thread_id":{parent}}}}}"#
+            )
+        };
+        let user = r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"Fix   the\nlogin"}]}}}"#;
+        let write = |name: &str, body: String| std::fs::write(day.join(name), body).unwrap();
+        write(
+            "rollout-a-11111111.jsonl",
+            format!("{}\n{user}\n", meta("11111111", "cli", "null")),
+        );
+        write(
+            "rollout-b-22222222.jsonl",
+            format!("{}\n{user}\n", meta("22222222", "cli", "null")),
+        );
+        write(
+            "rollout-c-33333333.jsonl",
+            format!("{}\n{user}\n", meta("33333333", "exec", "null")),
+        );
+        write(
+            "rollout-d-44444444.jsonl",
+            format!("{}\n", meta("44444444", "cli", r#""11111111""#)),
+        );
+        std::fs::write(
+            root.join("session_index.jsonl"),
+            concat!(
+                r#"{"id":"22222222","thread_name":"First name","updated_at":"x"}"#,
+                "\n",
+                r#"{"id":"22222222","thread_name":"Renamed","updated_at":"y"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let mut rows = scan_codex(&root);
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        let got: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|r| (r.id.as_str(), r.cwd.as_str(), r.title.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("11111111", "/w/repo", "Fix the login"),
+                ("22222222", "/w/repo", "Renamed"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
