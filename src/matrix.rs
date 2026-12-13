@@ -284,11 +284,18 @@ pub fn launch_flags(kind: Kind, name: &str, cwd: &str) -> Result<String> {
 /// called, and a chat that has not started hears nothing. (Not by marking
 /// them `required`: Codex will not start at all without a required server,
 /// and an agent without its chat beats no agent.)
+///
+/// And it is told to follow `notifications/tools/list_changed`, which by
+/// default it ignores: a new agent's chat offers only `claim_name` until a
+/// name is claimed, and without this Codex keeps that one-tool list (no
+/// reply, no fetch) until it restarts.
 fn codex_mcp_flags(sidecars: &[(&str, &Talkback)]) -> Result<String> {
     let exe = std::env::current_exe().context("resolving warren binary path")?;
     let servers = std::iter::once(SERVER).chain(sidecars.iter().map(|(n, _)| *n));
-    let eager = std::iter::once("--disable mcp_lazy_stdio_startup".to_string());
-    Ok(eager
+    let features = std::iter::once(
+        "--disable mcp_lazy_stdio_startup --enable mcp_tool_list_changed".to_string(),
+    );
+    Ok(features
         .chain(servers.map(|server| {
             crate::hooks::codex_config(
                 &format!("mcp_servers.{server}"),
@@ -1518,9 +1525,10 @@ mod tests {
         let tb: Talkback = serde_json::from_str(r#"{"channel":"/t.py"}"#).unwrap();
         let flags = codex_mcp_flags(&[("talkback", &tb)]).unwrap();
         let exe = std::env::current_exe().unwrap().display().to_string();
-        assert!(
-            flags.starts_with("--disable mcp_lazy_stdio_startup -c 'mcp_servers.warren-matrix={")
-        );
+        assert!(flags.starts_with(
+            "--disable mcp_lazy_stdio_startup --enable mcp_tool_list_changed \
+             -c 'mcp_servers.warren-matrix={"
+        ));
         for server in ["warren-matrix", "talkback"] {
             assert!(
                 flags.contains(&format!(
