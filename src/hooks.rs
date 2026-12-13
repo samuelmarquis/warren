@@ -176,6 +176,9 @@ const CODEX_FLAGS_SOURCE: &str = "/<session-flags>/config.toml";
 /// - no paste-burst detection: warren types into the prompt itself
 ///   (`/rename`, chat), and a fast run of keys followed by Enter is how Codex
 ///   tells a paste from typing, turning that Enter into a newline.
+/// - resuming where it is started, not where the conversation last ran:
+///   the agent's directory is warren's to say (`set --dir` moves it), and
+///   Codex otherwise goes back to the old one, or stops to ask which.
 pub fn codex_flags(exe: &std::path::Path) -> String {
     let bin = shell_exe(exe);
     let mut hooks = serde_json::Map::new();
@@ -196,6 +199,7 @@ pub fn codex_flags(exe: &std::path::Path) -> String {
         codex_config("hooks", &Value::Object(hooks)),
         codex_config("tui.terminal_title", &json!(["thread-name"])),
         codex_config("disable_paste_burst", &json!(true)),
+        codex_config("tui.resume_cwd", &json!("current")),
     ]
     .join(" ")
 }
@@ -665,6 +669,7 @@ mod tests {
         );
         assert!(flags.contains(r#"-c 'tui.terminal_title=["thread-name"]'"#));
         assert!(flags.contains("-c 'disable_paste_burst=true'"));
+        assert!(flags.contains(r#"-c 'tui.resume_cwd="current"'"#));
     }
 
     #[test]

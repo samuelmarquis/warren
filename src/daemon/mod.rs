@@ -444,9 +444,6 @@ struct Daemon {
     /// `/rename …` is typed; the Enter goes in a moment later, apart from the
     /// text, so it reads as a keypress rather than part of a paste.
     retitle_enter_at: Option<Instant>,
-    /// Someone typed at the agent since its last turn began: the prompt may
-    /// hold a draft, and a `/rename` typed over it would mangle both.
-    typed_since_turn: bool,
     /// Last printable keypress from a viewer: holds off idle `<channel …>`
     /// pastes mid-sentence without blocking permanently on stray keys.
     last_typed: Option<Instant>,
@@ -617,7 +614,6 @@ pub fn run(args: DaemonArgs) -> Result<()> {
         noted: None,
         retitle: None,
         retitle_enter_at: None,
-        typed_since_turn: false,
         last_typed: None,
         channel_queue: VecDeque::new(),
         channel_enter_at: None,
@@ -1103,7 +1099,6 @@ impl Daemon {
         self.sigkilled = false;
         self.retitle_enter_at = None;
         self.channel_enter_at = None;
-        self.typed_since_turn = !self.pty_in.is_empty();
         self.last_typed = None;
         self.draft_lines = 0;
         self.hook = None; // no process, no lifecycle state
@@ -1262,7 +1257,6 @@ impl Daemon {
                     // cap keeps a wake that never lands from growing a heap.
                     if self.pty.is_some() || self.pty_in.len() + bytes.len() <= ASLEEP_INPUT_CAP {
                         self.pty_in.extend_from_slice(&bytes);
-                        self.typed_since_turn = true;
                         // A draft is whatever a viewer typed or pasted since
                         // the turn began: printable keys, a paste, a newline
                         // put in with ctrl+j or alt+enter. Only the turn
@@ -1402,7 +1396,6 @@ impl Daemon {
                 self.hook = Some(state);
                 if state == HookState::Working {
                     // Whatever was typed went in with the prompt.
-                    self.typed_since_turn = false;
                     self.last_typed = None;
                     self.draft_lines = 0;
                 }
@@ -1944,17 +1937,15 @@ impl Daemon {
         }
     }
 
-    /// Type a pending `/rename` into Claude Code, when that cannot land in
+    /// Type a pending `/rename` into the harness, when that cannot land in
     /// the middle of anything: awake, idle by the hooks' word, the screen
-    /// settled, and nothing typed since the last prompt went in.
+    /// settled, and no one typing (a draft left alone is cleared first).
     fn deliver_retitle(&mut self) {
         if let Some(at) = self.retitle_enter_at {
             if Instant::now() >= at {
                 self.retitle_enter_at = None;
                 if self.pty.is_some() {
                     self.pty_in.push(b'\r');
-                    // Our own keys, not a draft of someone's.
-                    self.typed_since_turn = false;
                 }
             }
             return;
@@ -1965,9 +1956,17 @@ impl Daemon {
             || self.power != Power::Awake
             || !self.at_idle_prompt()
             || (self.spawn.kind.retitle_needs_session() && self.sid.is_none())
-            || self.typed_since_turn
+            || self
+                .last_typed
+                .is_some_and(|t| t.elapsed() < typing_quiet())
             || self.last_output.elapsed() < RETITLE_QUIET
         {
+            return;
+        }
+        // Only typing holds it back, as it does chat: any key at all (an
+        // Esc, a focus report) used to, until a turn began, and a turn
+        // never began, because chat waits for the rename to go in first.
+        if self.clear_stale_draft("retitle") {
             return;
         }
         let Some(name) = self.retitle.take() else {
@@ -1982,6 +1981,28 @@ impl Daemon {
         self.pty_in
             .extend_from_slice(format!("/rename {name}").as_bytes());
         self.retitle_enter_at = Some(Instant::now() + RETITLE_ENTER_AFTER);
+    }
+
+    /// A draft left alone past `typing_quiet` is a stray, not a message
+    /// being written: clear it, so what warren types next (chat, `/rename`)
+    /// goes in on its own instead of glued to it. End, then Ctrl-U line by
+    /// line (each press clears to the start of a line, or joins it to the
+    /// one above); spare presses on an empty prompt do nothing. The repaint
+    /// holds the caller back until the prompt settles. True if it cleared.
+    fn clear_stale_draft(&mut self, why: &str) -> bool {
+        if self.last_typed.is_none() {
+            return false;
+        }
+        let presses = (2 * (self.draft_lines + 1)).min(DRAFT_CLEAR_MAX);
+        self.logf(&format!(
+            "{why}: clearing a stale draft ({presses} x ctrl-u)"
+        ));
+        self.pty_in.extend_from_slice(b"\x1b[F");
+        self.pty_in.extend(std::iter::repeat_n(0x15u8, presses));
+        self.last_typed = None;
+        self.draft_lines = 0;
+        self.last_output = Instant::now();
+        true
     }
 
     /// Is the harness sitting at its prompt? Its hooks say so; before any
@@ -2002,7 +2023,6 @@ impl Daemon {
                 self.channel_enter_at = None;
                 if self.pty.is_some() {
                     self.pty_in.push(b'\r');
-                    self.typed_since_turn = false;
                     self.last_typed = None;
                     self.draft_lines = 0;
                 }
@@ -2023,22 +2043,7 @@ impl Daemon {
         {
             return;
         }
-        if self.last_typed.is_some() {
-            // A draft left alone this long is a stray, not a message being
-            // written: clear it, so the chat goes in on its own instead of
-            // glued to it. End, then Ctrl-U line by line (each press clears
-            // to the start of a line, or joins it to the one above); spare
-            // presses on an empty prompt do nothing. The repaint holds the
-            // paste back until the prompt settles.
-            let presses = (2 * (self.draft_lines + 1)).min(DRAFT_CLEAR_MAX);
-            self.logf(&format!(
-                "channel wake: clearing a stale draft ({presses} x ctrl-u)"
-            ));
-            self.pty_in.extend_from_slice(b"\x1b[F");
-            self.pty_in.extend(std::iter::repeat_n(0x15u8, presses));
-            self.last_typed = None;
-            self.draft_lines = 0;
-            self.last_output = Instant::now();
+        if self.clear_stale_draft("channel wake") {
             return;
         }
         let batch: Vec<String> = self.channel_queue.drain(..).collect();

@@ -5125,6 +5125,44 @@ fn chat_waits_for_a_draft_being_written_and_clears_one_left_alone() {
 }
 
 #[test]
+fn a_key_that_is_not_typing_holds_back_neither_a_rename_nor_chat() {
+    let home = TestHome::new("esc-rename");
+    // An Antigravity agent renamed just before someone pressed Esc in its
+    // pane (or the dashboard sent a focus report): chat waits for the
+    // rename, so if the key held the rename back until a turn, nothing
+    // reached the agent at all.
+    let sock = new_agy(
+        &home,
+        "escaped",
+        "stty raw -echo; printf '\\033[?2004hready\\r\\n'; cat -v",
+        &[],
+    );
+    assert!(wait_for_screen(&sock, "ready", 5_000));
+    hook(&sock, "waiting", "conv-e");
+    let (mut viewer, _) = Viewer::attach(&sock, 120, 24);
+    viewer.send(&ToDaemon::Input(proto::b64_encode(b"\x1b")));
+    viewer.send(&ToDaemon::Input(proto::b64_encode(b"\x1b[I")));
+    viewer.send(&ToDaemon::SetMeta {
+        name: Some("renamed".into()),
+        color: None,
+        pinned: Some(true),
+        slot: None,
+        retitle: true,
+    });
+    push_chat(&sock, "hi-escaped");
+
+    let flat_screen = || screen_of(&sock).split_whitespace().collect::<String>();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !flat_screen().contains("hi-escaped") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let flat = flat_screen();
+    let rename = flat.find("/renamerenamed").expect("the rename went in");
+    let chat = flat.find("hi-escaped").expect("and then the chat");
+    assert!(rename < chat, "{}", screen_of(&sock));
+}
+
+#[test]
 fn fetch_messages_suppresses_duplicate_injection_without_dropping_newer_messages() {
     use std::io::BufRead;
     use std::os::unix::fs::PermissionsExt;

@@ -761,6 +761,7 @@ fn take_instructions_in(dir: &Path, session: Option<&str>) -> Option<String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "_".to_string());
     let marker = dir.join(format!("instructions.{sid}"));
+    prune_markers(dir, &marker);
     let had = std::fs::read_to_string(&marker).unwrap_or_default();
     // Before this kept a list, the marker said "1": that conversation had
     // everything there was.
@@ -815,6 +816,38 @@ fn take_instructions_in(dir: &Path, session: Option<&str>) -> Option<String> {
     now_given.dedup();
     let _ = write_private(&marker, format!("{}\n", now_given.join("\n")).as_bytes());
     Some(out)
+}
+
+/// How long a conversation's instructions marker outlives its last use.
+const MARKER_UNUSED_FOR: Duration = Duration::from_secs(14 * 24 * 3600);
+
+/// One marker per conversation would pile up forever (every Antigravity
+/// subagent is a conversation of its own), so each use freshens this one's
+/// and markers nobody has used in two weeks go. A conversation that comes
+/// back after that is told the instructions again, once.
+fn prune_markers(dir: &Path, current: &Path) {
+    if let Ok(f) = std::fs::File::options().write(true).open(current) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_marker = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("instructions."));
+        let unused = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > MARKER_UNUSED_FOR);
+        if is_marker && unused && path != current {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -1451,6 +1484,31 @@ mod tests {
         // A marker from before the list ("1") means it had everything.
         std::fs::write(dir.join("instructions.conv-3"), "1\n").unwrap();
         assert_eq!(take_instructions_in(&dir, Some("conv-3")), None);
+
+        // Markers unused for weeks go; the conversation asking keeps its own,
+        // however old, and a note is never mistaken for a marker.
+        let weeks_ago = std::time::SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+        let age = |name: &str| {
+            std::fs::File::options()
+                .write(true)
+                .open(dir.join(name))
+                .unwrap()
+                .set_modified(weeks_ago)
+                .unwrap()
+        };
+        for name in [
+            "instructions.conv-2",
+            "instructions.conv-3",
+            "talkback.instructions",
+        ] {
+            age(name);
+        }
+        assert_eq!(take_instructions_in(&dir, Some("conv-3")), None);
+        assert!(!dir.join("instructions.conv-2").exists());
+        assert!(dir.join("instructions.conv-1").exists());
+        assert!(dir.join("talkback.instructions").exists());
+        let kept = std::fs::metadata(dir.join("instructions.conv-3")).unwrap();
+        assert!(kept.modified().unwrap().elapsed().unwrap() < Duration::from_secs(60));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
