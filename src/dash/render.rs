@@ -450,7 +450,13 @@ fn draw_pane_line(
         if budget == 0 {
             break;
         }
-        let text: String = span.text.chars().take(budget).collect();
+        // A daemon from before `cell_char` still sends its tabs.
+        let text: String = span
+            .text
+            .chars()
+            .take(budget)
+            .map(spans::cell_char)
+            .collect();
         budget -= text.chars().count();
         if dim {
             // Bold and dim fight; the frozen screen is background now, so dim

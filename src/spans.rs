@@ -58,6 +58,15 @@ impl Span {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct LineSpans(pub Vec<Span>);
 
+/// What a cell shows. alacritty marks the cell a tab started from with
+/// `'\t'` (so copying gives the tab back), but the tab already moved the
+/// cursor; sent on as a tab it would jump again, to the viewer's own tab
+/// stops, which count from the window's edge and not the pane's: the line
+/// slides right and wraps into the sidebar.
+pub fn cell_char(c: char) -> char {
+    if c == '\t' { ' ' } else { c }
+}
+
 /// Build the SGR escape selecting a span's style (always starts from reset,
 /// so spans are self-contained).
 pub fn sgr_sequence(span: &Span) -> String {

@@ -149,7 +149,7 @@ impl AgentTerm {
         let mut last = 0usize;
         for i in 0..cols {
             let cell = &row[Column(i)];
-            let blank = cell.c == ' '
+            let blank = spans::cell_char(cell.c) == ' '
                 && resolve_color(colors, cell.bg) == Color::Default
                 && !cell
                     .flags
@@ -171,12 +171,13 @@ impl AgentTerm {
             let fg = resolve_color(colors, cell.fg);
             let bg = resolve_color(colors, cell.bg);
             let attrs = map_attrs(cell.flags);
+            let c = spans::cell_char(cell.c);
             match spans.last_mut() {
                 Some(prev) if prev.fg == fg && prev.bg == bg && prev.attrs == attrs => {
-                    prev.text.push(cell.c);
+                    prev.text.push(c);
                 }
                 _ => spans.push(Span {
-                    text: cell.c.to_string(),
+                    text: c.to_string(),
                     fg,
                     bg,
                     attrs,
@@ -263,6 +264,17 @@ mod tests {
         assert_eq!(snap[0].0[0].text, "hello world");
         assert_eq!(snap[1].0.len(), 0); // blank rows encode empty
         assert_eq!(at.cursor(), (0, 11));
+    }
+
+    #[test]
+    fn a_tab_reaches_viewers_as_the_spaces_it_moved_over() {
+        // Antigravity lays out its tables with tabs. Passed on, each would
+        // jump again to the viewer's tab stops, counted from the window's
+        // edge rather than the pane's.
+        let mut at = AgentTerm::new(20, 2, 0);
+        at.advance(b"ab\tc");
+        let snap = at.snapshot_screen_at(0);
+        assert_eq!(snap[0].0[0].text, "ab      c");
     }
 
     #[test]
