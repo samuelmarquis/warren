@@ -179,6 +179,10 @@ const CODEX_FLAGS_SOURCE: &str = "/<session-flags>/config.toml";
 /// - resuming where it is started, not where the conversation last ran:
 ///   the agent's directory is warren's to say (`set --dir` moves it), and
 ///   Codex otherwise goes back to the old one, or stops to ask which.
+/// - no offer to update at startup. Taking it (Enter does) updates Codex and
+///   exits 0, which is also how a person quits, so the agent was forgotten;
+///   and until someone answers, the agent never starts. `codex update`
+///   updates it.
 pub fn codex_flags(exe: &std::path::Path) -> String {
     let bin = shell_exe(exe);
     let mut hooks = serde_json::Map::new();
@@ -200,6 +204,7 @@ pub fn codex_flags(exe: &std::path::Path) -> String {
         codex_config("tui.terminal_title", &json!(["thread-name"])),
         codex_config("disable_paste_burst", &json!(true)),
         codex_config("tui.resume_cwd", &json!("current")),
+        codex_config("check_for_update_on_startup", &json!(false)),
     ]
     .join(" ")
 }
@@ -670,6 +675,7 @@ mod tests {
         assert!(flags.contains(r#"-c 'tui.terminal_title=["thread-name"]'"#));
         assert!(flags.contains("-c 'disable_paste_burst=true'"));
         assert!(flags.contains(r#"-c 'tui.resume_cwd="current"'"#));
+        assert!(flags.contains("-c 'check_for_update_on_startup=false'"));
     }
 
     #[test]

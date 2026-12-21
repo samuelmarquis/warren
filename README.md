@@ -252,6 +252,8 @@ What differs is how each harness speaks to warren:
   own prompt rather than replacing it. Model and reasoning are `--extra`,
   e.g. `--extra='-m gpt-6.3-astra -c model_reasoning_effort=persistent'`, or
   `~/.codex/config.toml`.
+  Codex's offer to update at startup is off, since taking it ends the agent;
+  run `codex update` when you want a newer one.
   The first Codex agent in a repository Codex has not been told to trust
   stops at its "Trust this folder?" prompt; warren leaves that answer to you,
   and Codex keeps it in `~/.codex/config.toml` for the next one.
