@@ -677,7 +677,7 @@ fn draw_status(dash: &mut Dash, out: &mut String) {
         format!(" {flash}")
     } else if matches!(dash.sub, Sub::Cmd) {
         format!(
-            " :{}\u{2588}   q detach · q! quit+kill all · color #hex/index",
+            " :{}\u{2588}   q detach · q! quit+sleep all · color #hex/index",
             dash.cmdline
         )
     } else if matches!(dash.sub, Sub::Rename) {

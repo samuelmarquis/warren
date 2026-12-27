@@ -19,8 +19,8 @@ pub enum Outcome {
     Continue,
     /// Detach: leave agents running.
     Quit,
-    /// Kill every agent, then exit.
-    QuitKillAll,
+    /// Put every agent to sleep, then exit.
+    QuitSleepAll,
 }
 
 const CTRL_SPACE: u8 = 0x00;
@@ -277,7 +277,7 @@ fn kill_key(dash: &mut Dash, bytes: &[u8]) -> (usize, Option<Outcome>) {
 fn run_command(dash: &mut Dash, cmd: &str) -> Option<Outcome> {
     match cmd {
         "q" | "qa" | "wq" => return Some(Outcome::Quit),
-        "q!" | "qa!" => return Some(Outcome::QuitKillAll),
+        "q!" | "qa!" => return Some(Outcome::QuitSleepAll),
         "" => return None,
         _ => {}
     }

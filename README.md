@@ -188,7 +188,7 @@ color-coded (CLAUDE orange, NORMAL green, EDIT purple):
 | `z` | sleep the agent (or wake a sleeping one) |
 | `Z` | sleep it even mid-turn, losing the turn (restart a stuck or updated claude) |
 | `x` | close agent (y/n confirm) |
-| `:` | command line — `:q` detach · `:q!` kill all · `:color #hex\|index` · `:set dir ~/x` · `:join #room` · `:restore` |
+| `:` | command line — `:q` detach · `:q!` sleep all and quit · `:color #hex\|index` · `:set dir ~/x` · `:join #room` · `:restore` |
 
 `Ctrl-\` detaches from anywhere, and `Ctrl-Z` sleeps the focused agent from
 anywhere — it is never forwarded, because a terminal's own `^Z` is SUSP and

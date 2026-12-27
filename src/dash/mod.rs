@@ -492,7 +492,9 @@ pub fn run() -> Result<()> {
     let _ = rustix::termios::tcsetattr(&stdin, rustix::termios::OptionalActions::Now, &saved);
 
     match result {
-        Ok(input::Outcome::QuitKillAll) => println!("warren: killed all agents"),
+        Ok(input::Outcome::QuitSleepAll) => println!(
+            "warren: every agent is asleep (type at one, or 'warren wake NAME', to resume it)"
+        ),
         Ok(_) => println!("warren: detached — agents keep running ('warren' to return)"),
         Err(ref e) => eprintln!("warren: {e:#}"),
     }
@@ -669,9 +671,9 @@ fn run_inner(stdin: &std::io::Stdin) -> Result<input::Outcome> {
                         match input::handle_bytes(&mut dash, &buf[..n]) {
                             input::Outcome::Continue => {}
                             input::Outcome::Quit => break 'main input::Outcome::Quit,
-                            input::Outcome::QuitKillAll => {
-                                kill_all(&mut dash);
-                                break 'main input::Outcome::QuitKillAll;
+                            input::Outcome::QuitSleepAll => {
+                                sleep_all(&mut dash);
+                                break 'main input::Outcome::QuitSleepAll;
                             }
                         }
                     }
@@ -1157,12 +1159,18 @@ fn update_write_interest(dash: &Dash, poller: &Poller) {
     }
 }
 
-fn kill_all(dash: &mut Dash) {
+/// `:q!`: every agent on every machine in the sidebar to sleep, mid-turn or
+/// not, as `Z` does one. Asleep, an agent keeps its note and its chat, so
+/// typing at it brings it back; a kill would end it for good. One with no
+/// session id yet is left running, since its sleep could not be undone.
+fn sleep_all(dash: &mut Dash) {
     for agent in &mut dash.agents {
-        agent.send(&ToDaemon::Kill);
-        agent.flush();
+        if !agent.asleep() && agent.resumable() {
+            agent.send(&ToDaemon::Sleep);
+            agent.flush();
+        }
     }
-    // Give the Kill frames a beat to leave our socket buffers.
+    // Give the Sleep frames a beat to leave our socket buffers.
     std::thread::sleep(Duration::from_millis(150));
     for agent in &mut dash.agents {
         agent.flush();
